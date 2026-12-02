@@ -1,0 +1,75 @@
+# =============================================================================
+# Docker Compose: La Roca Distributed Grid (3-Node Scaled Cluster)
+# Project: La Roca Micro-PubSub v1.5.0
+# Responsibility: Multi-node cluster orchestration for scaled grid testing.
+# =============================================================================
+name: la-roca-grid
+
+services:
+  node1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lr-grid-node1
+    labels:
+      - "project=laroca-test"
+    environment:
+      - ROCK_NODE_ID=1
+      - ROCK_PEERS=172.31.77.102,172.31.77.103
+      - ROCK_REDIRECT_IP=172.31.77.102
+      - ROCK_REDIRECT_PORT=8080
+    networks:
+      grid_net:
+        ipv4_address: 172.31.77.101
+    ports:
+      - "18081:8080"
+      - "18091:8081/udp"
+    restart: unless-stopped
+
+  node2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lr-grid-node2
+    labels:
+      - "project=laroca-test"
+    environment:
+      - ROCK_NODE_ID=2
+      - ROCK_PEERS=172.31.77.101,172.31.77.103
+      - ROCK_REDIRECT_IP=172.31.77.103
+      - ROCK_REDIRECT_PORT=8080
+    networks:
+      grid_net:
+        ipv4_address: 172.31.77.102
+    ports:
+      - "18082:8080"
+      - "18092:8081/udp"
+    restart: unless-stopped
+
+  node3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lr-grid-node3
+    labels:
+      - "project=laroca-test"
+    environment:
+      - ROCK_NODE_ID=3
+      - ROCK_PEERS=172.31.77.101,172.31.77.102
+      - ROCK_REDIRECT_IP=172.31.77.101
+      - ROCK_REDIRECT_PORT=8080
+    networks:
+      grid_net:
+        ipv4_address: 172.31.77.103
+    ports:
+      - "18083:8080"
+      - "18093:8081/udp"
+    restart: unless-stopped
+
+networks:
+  grid_net:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.31.77.0/24

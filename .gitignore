@@ -33,6 +33,8 @@ docker-volumes/
 *.log
 *.out
 *.strace
+# Python bytecode (grid test harness imports)
+__pycache__/
 # Core dumps generated during segmentation faults (Memory safety audits)
 /core
 vgcore.*

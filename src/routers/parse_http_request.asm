@@ -83,6 +83,20 @@ parse_http_request:
 
 .p_get:
     AFL_EDGE 0x0002
+
+    ; --- GRID TOPOLOGY FAST PATH ---
+    ; First 8 request bytes little-endian for "GET /met".
+    mov r8, qword [rdi]
+    mov r9, 0x74656D2F20544547  ; movabs required: cmp r64,imm32 truncates
+    cmp r8, r9
+    jne .p_get_routes
+    mov al, byte [rdi + 9]      ; full path must be "/meta", not "/metadata"
+    cmp al, ' '
+    je .p_meta
+    cmp al, '?'
+    je .p_meta
+
+.p_get_routes:
     ; Load the first 8 bytes following 'GET ' for fast prefix masking
     mov rax, qword [rdi + 4]
 
@@ -176,6 +190,10 @@ parse_http_request:
 .p_stats:
     AFL_EDGE 0x0008
     mov rax, ROUTE_STATS
+    jmp .p_exit
+.p_meta:
+    AFL_EDGE 0x0012
+    mov rax, ROUTE_META
     jmp .p_exit
 .p_sub:
     AFL_EDGE 0x0009

@@ -29,8 +29,9 @@ WORKDIR /app
 # Copy ONLY the compiled static binary from the builder stage
 COPY --from=builder /build/bin/micro-pubsub /app/micro-pubsub
 
-# Expose the HTTP router port
+# Data plane (HTTP) + control plane (UDP gossip / heartbeats)
 EXPOSE 8080
+EXPOSE 8081/udp
 
 # Declare the volume to ensure the Ring Buffers (mmap files)
 # survive container restarts, enforcing Disk Authority.

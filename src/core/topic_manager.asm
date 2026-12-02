@@ -116,7 +116,15 @@ _reg_from_scan:
     jmp .copy_char
 
 .dispatch:
+    ; v1.5.0: only *.log files are topics. Skip cluster.idx and any other
+    ; control-plane or auxiliary file living under topics/.
+    cmp dword [rsi], 0x00676F6C     ; "log\0"
+    jne .skip_non_topic
+
     lea rdi, [temp_name_buf]
     ; create_new_topic will read the file, enforce Disk Authority, and map it
     call create_new_topic
+    ret
+
+.skip_non_topic:
     ret

@@ -112,6 +112,11 @@ reject PRs that skip documentation or tests, even if the code looks correct.
   mergeable until that gap is closed or explicitly justified in the PR.
 - Behavior change in the engine → add or extend a bash suite under `tests/` and
   wire it into [`tests/run_all_tests.sh`](tests/run_all_tests.sh).
+- Control-plane / data-plane change → extend the Docker-only grid suite
+  (`tests/grid/`, Stories T1.x.y) and wire it into
+  [`tests/grid/run_grid_tests.sh`](tests/grid/run_grid_tests.sh).
+- New pure module (no syscalls) → mandatory `*_test.c` sidecar in the same
+  directory, executed by [`tests/run_unit_tests.sh`](tests/run_unit_tests.sh).
 - Change to the L7 parser or router → also extend `tests/corpus/` with new seeds
   and run the fuzz smoke test.
 - Where practical, demonstrate the test **fails before** the fix and **passes
@@ -125,7 +130,8 @@ Run these before requesting review and paste the results in the PR:
 
 ```bash
 make clean && make          # builds clean
-./tests/run_all_tests.sh    # mandatory: config + e2e + security + stability
+./tests/run_all_tests.sh    # mandatory: config + e2e + security + stability (+ grid)
+./tests/run_unit_tests.sh   # mandatory for pure modules (no-syscall parsers)
 ```
 
 Additionally, depending on the change:
@@ -133,6 +139,7 @@ Additionally, depending on the change:
 ```bash
 ./tests/run_all_tests.sh --stress   # hot-path / concurrency changes
 ./tests/test_fuzz_smoke.sh          # parser / router changes
+./tests/grid/run_grid_tests.sh      # control/data plane changes (Docker)
 go vet tests/bench.go               # bench.go changes
 bash -n tests/*.sh                  # shell changes
 ```

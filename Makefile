@@ -15,6 +15,8 @@ LDFLAGS = -m elf_x86_64
 SRC_DIR = src
 CORE_DIR = src/core
 ROUTERS_DIR = src/routers
+HANDLERS_DIR = src/handlers
+UTILS_DIR = src/utils
 BUILD_DIR = build
 BIN_DIR = bin
 
@@ -24,13 +26,15 @@ TARGET = $(BIN_DIR)/micro-pubsub
 # Find all .asm files in the directories
 SOURCES = $(wildcard $(SRC_DIR)/*.asm) \
           $(wildcard $(CORE_DIR)/*.asm) \
-          $(wildcard $(ROUTERS_DIR)/*.asm)
+          $(wildcard $(ROUTERS_DIR)/*.asm) \
+          $(wildcard $(HANDLERS_DIR)/*.asm) \
+          $(wildcard $(UTILS_DIR)/*.asm)
 
 # Generate a list of .o files in the build directory
 OBJECTS = $(patsubst %.asm, $(BUILD_DIR)/%.o, $(notdir $(SOURCES)))
 
 # VPATH tells make where to look for dependencies
-VPATH = $(SRC_DIR):$(CORE_DIR):$(ROUTERS_DIR)
+VPATH = $(SRC_DIR):$(CORE_DIR):$(ROUTERS_DIR):$(HANDLERS_DIR):$(UTILS_DIR)
 
 # Default target
 all: dirs $(TARGET)
@@ -47,7 +51,7 @@ $(TARGET): $(OBJECTS)
 
 # Assembly stage
 $(BUILD_DIR)/%.o: %.asm
-	$(ASM) $(ASMFLAGS) -i $(SRC_DIR)/ -i $(CORE_DIR)/ -i $(SRC_DIR)/include/ -o $@ $<
+	$(ASM) $(ASMFLAGS) -i $(SRC_DIR)/ -i $(CORE_DIR)/ -i $(ROUTERS_DIR)/ -i $(HANDLERS_DIR)/ -i $(UTILS_DIR)/ -i $(SRC_DIR)/include/ -o $@ $<
 
 # Clean up build artifacts
 clean:

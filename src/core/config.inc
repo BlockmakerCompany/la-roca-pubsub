@@ -42,6 +42,7 @@
 %define ROUTE_PUB         5
 %define ROUTE_MPUB        6
 %define ROUTE_BAD_TOPIC   7
+%define ROUTE_META        8
 
 ; Common Syscalls (x86_64)
 %define SYS_READ      0
@@ -55,6 +56,8 @@
 %define SYS_SENDFILE  40
 %define SYS_SOCKET    41
 %define SYS_ACCEPT    43
+%define SYS_SENDTO    44
+%define SYS_RECVFROM  45
 %define SYS_BIND      49
 %define SYS_LISTEN    50
 %define SYS_SETSOCKOPT 54
@@ -62,10 +65,21 @@
 %define SYS_FTRUNCATE 77
 %define SYS_MKDIR     83
 %define SYS_TIME      201
+%define SYS_CLOCK_GETTIME 228
 
 %define SYS_EPOLL_WAIT  232
 %define SYS_EPOLL_CTL   233
 %define SYS_EPOLL_CREATE1 291
+
+; Network constants shared by the TCP and UDP planes
+%define AF_INET       2
+%define SOCK_DGRAM    2
+%define SOCK_NONBLOCK 0x800
+%define IPPROTO_UDP   17
+%define SOL_SOCKET    1
+
+; Distributed Grid constants (heartbeat, Raft-Lite, /meta geometry)
+%include "cluster.inc"
 
 ; =============================================================================
 ; MACRO: TRACE

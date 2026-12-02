@@ -6,7 +6,7 @@ info:
     Provides ultra-low latency message brokering using memory-mapped files (mmap) and hardware-level atomic operations.
     Features dynamic Named Topics with Auto-Provisioning, O(log N) Binary Search resolution, Batch Consumption, 
     and Hardware-Aligned Routing Keys for Stream Processing.
-  version: 1.4.0
+  version: 1.5.0
   contact:
     name: Engineering Team
 
@@ -44,6 +44,73 @@ paths:
                     type: integer
                   topics_active:
                     type: integer
+
+  /meta:
+    get:
+      summary: Live Distributed Grid Topology
+      description: >
+        Returns the live partition map read from `topics/cluster.idx`.
+        Smart clients use it to hash a key locally and connect directly to the
+        owning node. `part` is a 32-bit partition ownership bitmask.
+      operationId: getClusterMeta
+      responses:
+        '200':
+          description: The current live topology.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cluster_size:
+                    type: integer
+                    example: 2
+                  leader:
+                    type: integer
+                    example: 2
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                          example: 1
+                        part:
+                          type: integer
+                          example: 5
+                        ip:
+                          type: string
+                          description: >
+                            IPv4 captured from the node's gossip beacons into
+                            the per-node address registry. Omitted when the
+                            node's address has not been observed yet.
+                          example: "172.31.0.11"
+
+  /ready:
+    get:
+      summary: Kubernetes Readiness Probe
+      description: >
+        Differentiated from `/live`: answers 200 OK only once the mmap topic
+        files, the 4KB `cluster.idx` control-plane map, the UDP gossip socket
+        and initial DNS peer discovery (when configured) are fully initialized.
+        The flag is cleared the moment graceful shutdown starts, so endpoints
+        are cut before draining.
+      operationId: getReady
+      responses:
+        '200':
+          description: The engine serves traffic.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: "OK"
+        '503':
+          description: Booting or draining; do not route traffic here.
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: "NOT READY"
 
   /pub/{topic_name}:
     post:
@@ -86,8 +153,15 @@ paths:
       responses:
         '200':
           description: Message successfully committed to the Ring Buffer (and topic created if new).
+        '307':
+          description: >
+            Foreign partition fallback. The key is owned by another node; the
+            response `Location` points at the correct node and preserves the
+            original method and URI.
         '400':
           description: Bad Request (e.g., Topic name exceeds 16 bytes).
+        '414':
+          description: URI Too Long (redirect buffer bound exceeded).
         '500':
           description: Internal Error or Buffer Full (Backpressure).
 

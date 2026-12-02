@@ -1,178 +1,110 @@
-; -----------------------------------------------------------------------------
-; Module: src/main.asm
-; Project: La Roca Micro-PubSub
-; Responsibility: System entry point (_start). Orchestrates engine hydration,
-;                 environment parsing, and the Epoll-based TCP Reactor loop.
-; -----------------------------------------------------------------------------
-%include "core/config.inc"
+; ==============================================================================
+; FILE: main.asm
+; MODULE: System Entry Point
+; SUBSYSTEM: src
+; ARCH / DIALECT: x86_64 NASM
+; CALLING CONVENTION: System V AMD64 ABI
+; ==============================================================================
+; PURPOSE:
+;   Boots the engine: hydrates environment configuration, initializes storage,
+;   brings up the TCP data plane and UDP control plane, then transfers control
+;   to the non-returning epoll reactor.
+;
+; INPUT REGISTERS / STACK:
+;   - RSP: Linux process stack (argc, argv, envp).
+;
+; OUTPUT REGISTERS & FLAGS:
+;   Never returns on success; exits with code 1 on fatal bootstrap errors.
+;
+; CLOBBERS (Caller-Saved Destroyed):
+;   RAX, RCX, RDX, RSI, RDI, R8-R11.
+;
+; PRESERVED (Callee-Saved Maintained):
+;   Process entry point; no caller expectations.
+;
+; STACK REQUIREMENTS:
+;   - Alignment: The kernel enters _start with RSP 16-byte aligned.
+;
+; DEPENDENCIES / EXTERNS:
+;   config_loader, cluster_config, server_init, gossip_socket, cluster_state.
+; ==============================================================================
+%include "config.inc"
 
 extern vfs_init
 extern init_topics
-extern route_api
-extern boot_time            ; Defined in globals.asm (Uptime tracking)
-extern load_engine_config   ; Parses envp for dynamic geometry
-extern detect_cpu_features  ; CPUID-based AVX2 capability probe
+extern boot_time
+extern load_engine_config
+extern load_cluster_config
+extern detect_cpu_features
+extern init_server
+extern init_gossip_socket
+extern init_signal_shutdown
+extern init_cluster_state
+extern reactor_run
+extern engine_ready_flag
 
 section .data
-    msg_boot        db "La Roca Micro-PubSub starting on port 8080...", 10, 0
+    msg_boot        db "La Roca Micro-PubSub v1.5.0 Grid: TCP :8080 | UDP gossip", 10
     msg_boot_l      equ $ - msg_boot
 
-    msg_err_sock    db "FATAL: Could not bind socket.", 10, 0
-    msg_err_sock_l  equ $ - msg_err_sock
-
-    ; --- Socket Address Structure (sockaddr_in) ---
-    sockaddr        dw 2            ; sin_family: AF_INET (IPv4)
-                    dw 0x901F       ; sin_port: 8080 (Big-Endian/Network Byte Order)
-                    dd 0            ; sin_addr: INADDR_ANY (0.0.0.0)
-                    dq 0            ; Padding to 16 bytes
-
-    MAX_EVENTS      equ 1024        ; Max events per epoll_wait cycle
-
-section .bss
-    server_fd       resq 1          ; Master listening socket
-    epoll_fd        resq 1          ; Epoll instance file descriptor
-    http_buffer     resb 4096       ; Shared buffer for raw HTTP ingestion
-    epoll_events    resb MAX_EVENTS * 16 ; Array of struct epoll_event
-    ep_event        resb 16         ; Single epoll_event struct for CTL ops
+    msg_err_boot    db "FATAL: Distributed Grid bootstrap failed.", 10
+    msg_err_boot_l  equ $ - msg_err_boot
 
 section .text
     global _start
 
 ; -----------------------------------------------------------------------------
-; _start: Execution begins here.
+; _start: Engine genesis.
 ; -----------------------------------------------------------------------------
 _start:
-    ; =========================================================================
-    ; 0. CAPTURE ENGINE GENESIS (Boot Timestamp)
-    ; =========================================================================
-    SYSCALL SYS_TIME, 0         ; sys_time(NULL) -> Unix Epoch in RAX
-    mov [boot_time], rax        ; Hydrate global boot_time for uptime metrics
+    ; 0. Boot timestamp for /stats uptime.
+    SYSCALL SYS_TIME, 0
+    mov [boot_time], rax
 
-    ; =========================================================================
-    ; 0.5. ENVIRONMENT PARSING (Dynamic Geometry via envp)
-    ; =========================================================================
-    ; At entry, the Linux Kernel initializes the stack as follows:
-    ; [rsp]                  = argc
-    ; [rsp + 8]              = argv[0]
-    ; [rsp + 8 + argc*8]     = NULL (End of argv)
-    ; [rsp + 8 + argc*8 + 8] = envp[0] <--- The Environment Pointer starts here!
+    ; 1. Environment geometry (envp begins after argv's NULL terminator).
+    mov rdi, qword [rsp]
+    lea rsi, [rsp + 8 + rdi * 8 + 8]
+    call load_engine_config
 
-    mov rdi, [rsp]                 ; RDI = argc
-    lea rsi, [rsp + 8 + rdi*8 + 8] ; RSI = Pointer to the envp array
-    call load_engine_config        ; Parse envp and overwrite defaults in globals.asm
+    mov rdi, qword [rsp]
+    lea rsi, [rsp + 8 + rdi * 8 + 8]
+    call load_cluster_config
 
-    call detect_cpu_features       ; Probe AVX2 so hot loops pick SIMD vs scalar
+    call detect_cpu_features
 
-    ; =========================================================================
-    ; 1. CONSOLE INITIALIZATION
-    ; =========================================================================
+    ; 2. Console banner.
     DO_SYS_WRITE 1, msg_boot, msg_boot_l
 
-    ; =========================================================================
-    ; 2. STORAGE & ENGINE HYDRATION
-    ; =========================================================================
-    ; vfs_init and init_topics now use the geometry loaded from envp
-    call vfs_init               ; Ensure /topics directory exists
-    call init_topics            ; Scan disk for existing topics (Disk Authority)
+    ; 3. Storage hydration (Disk Authority).
+    call vfs_init
+    call init_topics
 
-    ; =========================================================================
-    ; 3. NETWORK STACK INITIALIZATION (TCP)
-    ; =========================================================================
-    ; Create Socket: AF_INET (2), SOCK_STREAM (1), IPPROTO_TCP (6)
-    SYSCALL SYS_SOCKET, 2, 1, 6
-    cmp rax, 0
-    jl .fatal_error
-    mov [server_fd], rax
+    ; 4. TCP data plane + epoll master.
+    call init_server
+    test rax, rax
+    jz .fatal_error
 
-    ; Set Socket Option: SO_REUSEADDR (Avoid "Address already in use" on restarts)
-    mov rax, 54                 ; sys_setsockopt
-    mov rdi, [server_fd]
-    mov rsi, 1                  ; SOL_SOCKET
-    mov rdx, 2                  ; SO_REUSEADDR
-    push qword 1                ; Option value: 1 (Enabled)
-    mov r10, rsp
-    mov r8, 4                   ; Size of int
-    syscall
-    pop rcx                     ; Restore stack
+    ; 5. UDP control plane registered in the same epoll tree.
+    call init_gossip_socket
+    test rax, rax
+    jz .fatal_error
 
-    ; Bind Socket to 0.0.0.0:8080
-    SYSCALL SYS_BIND, [server_fd], sockaddr, 16
-    cmp rax, 0
-    jl .fatal_error
+    ; 6. cluster.idx mmap and local node seed.
+    call init_cluster_state
+    test rax, rax
+    jz .fatal_error
 
-    ; Start Listening
-    SYSCALL SYS_LISTEN, [server_fd], 4096
+    ; 7. SIGTERM/SIGINT become a synchronous epoll event (no async handlers).
+    call init_signal_shutdown
+    test rax, rax
+    jz .fatal_error
 
-    ; =========================================================================
-    ; 4. EVENT REACTOR SETUP (Epoll)
-    ; =========================================================================
-    SYSCALL SYS_EPOLL_CREATE1, 0
-    mov [epoll_fd], rax
+    ; 8. All planes initialized: open the readiness gate (Story 1.11).
+    mov byte [engine_ready_flag], 1
 
-    ; Register the listening socket in the epoll instance
-    mov dword [ep_event], 1     ; EPOLLIN (Standard Read Event)
-    mov rax, [server_fd]
-    mov qword [ep_event + 4], rax
-
-    SYSCALL SYS_EPOLL_CTL, [epoll_fd], 1, [server_fd], ep_event
-
-    ; =========================================================================
-    ; 5. MAIN REACTOR LOOP
-    ; =========================================================================
-.event_loop:
-    DO_SYS_EPOLL_WAIT [epoll_fd], epoll_events, MAX_EVENTS, -1
-
-    mov r12, rax                ; r12 = Number of triggered events
-    xor r13, r13                ; r13 = Current event index
-
-.process_events:
-    cmp r13, r12
-    jge .event_loop             ; Cycle back to wait once batch is processed
-
-    ; Calculate pointer to current event: rbx = events + (index * 16)
-    mov rax, r13
-    shl rax, 4                  ; Each struct is 16 bytes (2^4)
-    lea rbx, [epoll_events + rax]
-    mov r14, qword [rbx + 4]    ; Extract the File Descriptor from data.fd
-
-    ; Check if the event is a new connection on the master socket
-    mov rax, [server_fd]
-    cmp r14, rax
-    je .handle_accept           ; Handle incoming connection
-    jmp .handle_client          ; Handle data from existing client
-
-.handle_accept:
-    SYSCALL SYS_ACCEPT, [server_fd], 0, 0
-    cmp rax, 0
-    jl .next_event
-    mov r15, rax                ; r15 = New Client FD
-
-    ; Add New Client to Epoll (Wait-Free/Non-Blocking mode encouraged)
-    mov dword [ep_event], 1     ; EPOLLIN
-    mov qword [ep_event + 4], r15
-    SYSCALL SYS_EPOLL_CTL, [epoll_fd], 1, r15, ep_event
-    jmp .next_event
-
-.handle_client:
-    ; Read raw HTTP request into shared buffer
-    DO_SYS_READ r14, http_buffer, 4096
-    cmp rax, 0
-    jle .close_client           ; Close if EOF (0) or error (-1)
-
-    ; Dispatch to Routing API
-    mov rdi, r14                ; rdi = FD
-    lea rsi, [http_buffer]      ; rsi = Request Pointer
-    mov rdx, rax                ; rdx = Bytes Read
-    call route_api
-
-.close_client:
-    DO_SYS_CLOSE r14
-
-.next_event:
-    inc r13                     ; Advance to next event in batch
-    jmp .process_events
+    ; 9. Non-returning event reactor.
+    call reactor_run
 
 .fatal_error:
-    ; Print error and exit with code 1
-    DO_SYS_WRITE 1, msg_err_sock, msg_err_sock_l
+    DO_SYS_WRITE 1, msg_err_boot, msg_err_boot_l
     SYSCALL SYS_EXIT, 1

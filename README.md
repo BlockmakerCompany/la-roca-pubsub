@@ -72,19 +72,57 @@ Modern message brokers (Kafka, RabbitMQ, Pulsar) are incredible tools, but they 
 │   │   ├── search_engine.asm   # O(log N) Binary Search for topic names
 │   │   ├── publisher.asm       # Lock-free writing and sfence barriers
 │   │   ├── subscriber.asm      # O(1) offset calculation and wait-free reading
-│   │   └── dma_worker.asm      # io_uring SQE preparation (staged; not wired yet)
+│   │   ├── dma_worker.asm      # io_uring SQE preparation (staged; not wired yet)
+│   │   ├── server_init.asm     # TCP :8080 listener + master epoll bootstrap
+│   │   ├── reactor.asm         # Single-clock epoll loop, FSM tick, bounded UDP drain
+│   │   ├── gossip_socket.asm   # UDP :8081 control-plane socket
+│   │   ├── gossip_rx.asm       # O(1) 16-byte heartbeat commit into cluster.idx
+│   │   ├── gossip_tx.asm       # Heartbeat + authoritative topology transmission
+│   │   ├── cluster_state.asm   # topics/cluster.idx mmap and local slot seed
+│   │   ├── cluster_config.asm  # Grid environment provisioning (node, peers, ports)
+│   │   ├── raft_fsm.asm        # Deterministic leader election / failover policy
+│   │   ├── topology.asm        # Deterministic partition ownership rebalance
+│   │   ├── topology_redistribute.asm # Immediate dead-node partition evacuation
+│   │   ├── node_addrs.asm      # Per-node IP registry + foreign-owner lookup
+│   │   ├── dns_resolve.asm     # Zero-libc UDP DNS A-query peer discovery
+│   │   ├── peer_reconcile.asm  # Scheduled peer add/drop diff (scale events)
+│   │   ├── signal_shutdown.asm # signalfd drain + msync flush + exit 0
+│   │   └── monotonic.asm       # CLOCK_MONOTONIC -> milliseconds (one per cycle)
+│   ├── handlers/               # v1.5.0 grid HTTP handlers
+│   │   ├── handle_meta.asm     # Live topology response + in-place Content-Length
+│   │   ├── meta_json.asm       # Zero-allocation JSON topology builder (+ node IPs)
+│   │   ├── handle_redirect.asm # Bounded 307 from the live partition owner
+│   │   └── handle_ready.asm    # Zero-allocation 200/503 readiness probe
 │   ├── routers/                # HTTP parsing and routing
 │   │   ├── route_api.asm       # Network-facing dispatcher (socket + handlers)
 │   │   ├── parse_http_request.asm  # Pure L7 parser (AFL++ fuzz target, no side effects)
 │   │   ├── handle_batch.asm    # High-throughput sequential message collector
 │   │   ├── handle_mpub.asm     # High-performance Multi-Publish batch ingestion
 │   │   └── handle_*.asm        # Specific endpoint handlers (Stats, Live, Pub, Sub)
-│   └── main.asm                # Bootstrapper, Epoll event loop, and TCP server
+│   ├── utils/                  # Reusable zero-allocation primitives
+│   │   ├── itoa.asm            # uint32 -> ASCII (minimal + fixed-4 digits)
+│   │   ├── key_match.asm       # Foreign partition key detection (X-Roca-Key / partition)
+│   │   ├── peer_parse.asm      # ROCK_PEERS dotted-quad parser
+│   │   ├── dns_wire.asm        # Pure DNS wire builder + bounded answer parser
+│   │   ├── dns_conf.asm        # Dotted-quad parser + /etc/resolv.conf reader
+│   │   ├── node_identity.asm   # ROCK_POD_NAME -> node_id hydration
+│   │   └── pod_ordinal.asm     # Pure trailing-ordinal parser (unit-tested)
+│   ├── include/                # Shared constants and syscall macros
+│   │   ├── syscalls.inc        # SYSCALL / DO_SYS_* macros
+│   │   └── cluster.inc         # Heartbeat layout, Raft states, buffer limits
+│   └── main.asm                # Bootstrapper and plane orchestration
 ├── tests/
 │   ├── test_e2e.sh                  # Deterministic E2E Bash test suite
 │   ├── test_security.sh             # Fuzzing and Buffer Overflow protections
 │   ├── test_config_persistence.sh   # Env poisoning and Disk Authority audits
 │   ├── test_stability.sh            # Post-stress healthcheck (concurrent hammer)
+│   ├── run_unit_tests.sh            # Foreground C runner for pure modules
+│   ├── grid/                        # v1.5.0 Distributed Grid acceptance suite
+│   │   ├── run_grid_tests.sh        # Stories 1.1 - 1.11 + Scaled E2E orchestrator
+│   │   ├── lib.sh / gridlib.py      # Docker-only harnesses
+│   │   ├── dnsmock.py               # Real DNS sidecar for discovery tests
+│   │   ├── test_scaled_cluster_e2e.py # 3-Node full cluster lifecycle test
+│   │   └── test_*.sh / test_*.py    # T1.1.1 - T1.11.3
 │   ├── bench.go                     # High-Frequency TCP concurrency benchmark
 │   ├── afl_harness.c                # AFL++ harness for the pure L7 parser
 │   ├── test_fuzz_smoke.sh           # No-crash smoke test for the fuzz harness
@@ -92,9 +130,11 @@ Modern message brokers (Kafka, RabbitMQ, Pulsar) are incredible tools, but they 
 │   └── run_all_tests.sh             # Master pipeline orchestrator
 ├── docs/
 │   ├── REGISTER_TOPOLOGY.md    # Canonical register pins across syscall/call boundaries
+│   ├── TESTING.md              # Host-vs-Docker test boundary and grid recipes
 │   └── INTERNAL_ROADMAP.md     # Internal engineering roadmap
 ├── Makefile                    # Toolchain configuration (NASM + LD)
-├── docker-compose.yaml         # Ecosystem simulation (Cluster/Node)
+├── docker-compose.yaml         # Single-node ecosystem simulation
+├── docker-compose.grid.yaml    # 3-Node Distributed Grid scaled cluster
 └── openapi.yaml                # OpenAPI 3.0 specification
 ```
 
@@ -128,6 +168,16 @@ You can define the geometry of your Ring Buffers by passing the following enviro
 | `ROCK_MSG_SIZE` | Fixed size in bytes for each message payload. | `256` |
 | `ROCK_MAX_MSGS` | Maximum number of messages a topic can hold. | `262143` |
 | `ROCK_KEY_SIZE` | Configurable routing key length (in bytes) for stream filtering. | `16` |
+| `ROCK_NODE_ID` | Grid identity (`0..255`) used in heartbeats and `cluster.idx`. | `1` |
+| `ROCK_GOSSIP_PORT` | UDP control-plane port for heartbeats/topology. | `8081` |
+| `ROCK_PARTITIONS` | Number of logical partitions (`1..32`) owned by the grid. | `3` |
+| `ROCK_PEERS` | Comma-separated peer `ip[:port]` list (numeric IPv4 only). | empty |
+| `ROCK_DNS_NAME` | Headless-service FQDN for zero-libc DNS peer discovery (when `ROCK_PEERS` is empty). | empty |
+| `ROCK_DNS_SERVER` | DNS resolver IPv4; falls back to the first `nameserver` in `/etc/resolv.conf`. | resolv.conf |
+| `ROCK_DNS_PORT` | DNS resolver port. | `53` |
+| `ROCK_POD_NAME` | StatefulSet pod name (Downward API); its trailing ordinal becomes the `node_id` when `ROCK_NODE_ID` is absent. | empty |
+| `ROCK_REDIRECT_IP` | Fallback IP injected into `307 Temporary Redirect` when no live owner is known. | `127.0.0.1` |
+| `ROCK_REDIRECT_PORT` | Fallback port injected into `307 Temporary Redirect`. | `8082` |
 
 *By default, the engine provisions **~64MB** per topic (256 bytes * 262143 messages + 256 bytes header). The 16-byte default key ensures 128-bit SIMD alignment for hardware-accelerated scanning.*
 
@@ -169,6 +219,27 @@ You can run the entire validation pipeline sequentially, culminating in the high
 # Run Config, E2E, Security, Stability, and (optionally) long Stress tests
 ./tests/run_all_tests.sh --stress
 ```
+
+### 0. Distributed Grid Acceptance (v1.5.0)
+Runs all eleven grid stories (T1.1.1 - T1.11.3, 37 tests) with every engine
+process inside Docker: `/meta` with live node IPs, 307 redirects driven by the
+live partition owner, UDP heartbeats, `cluster.idx`, leader election, failover,
+zero-libc DNS discovery, pod-ordinal identity, dynamic peer reconciliation,
+graceful shutdown, and the readiness probe. Set `SKIP_GRID=1` to omit it from
+the master pipeline.
+```bash
+./tests/grid/run_grid_tests.sh
+```
+
+### 0.1 Pure Module Unit Tests (Foreground)
+Pure modules (no syscalls) ship a standalone C test compiled and executed in
+the foreground against the NASM object, then cleaned up:
+```bash
+./tests/run_unit_tests.sh                  # all *_test.c under src/
+./tests/run_unit_tests.sh src/utils        # one folder
+```
+Currently covers `pod_ordinal.asm` (pod-ordinal parser) and `dns_wire.asm`
+(DNS wire builder/parser, including malformed-response bounds).
 
 ### 1. Functional Integration (E2E)
 Verifies the core pub/sub logic: sequence generation, topic auto-provisioning, and $O(1)$ consumption.
@@ -233,12 +304,14 @@ The engine listens on port `8080`. Topics are dynamically created (Auto-Provisio
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/live` | `GET` | System healthcheck. Returns 200 OK. |
+| `/live` | `GET` | Liveness healthcheck. Returns 200 OK while the event loop pumps. |
+| `/ready` | `GET` | **Kubernetes readiness:** 200 OK once storage, `cluster.idx`, UDP gossip and initial DNS discovery are up; 503 while booting or draining after `SIGTERM`. |
 | `/pub/{topic}` | `POST` | Appends a payload to the Ring Buffer. Returns 200 OK. |
 | `/mpub/{topic}` | `POST` | **High-Perf:** Appends multiple `\n` delimited payloads to the Ring Buffer. Returns 200 OK. |
 | `/sub/{topic}/{seq}` | `GET` | Reads a specific sequence. Returns 200 OK or 404 if not ready. |
 | `/batch/{topic}/{seq}/{n}` | `GET` | **High-Perf:** Consumes up to `n` messages starting from `seq`. |
 | `/stats` | `GET` | Returns system metrics and telemetry in JSON. |
+| `/meta` | `GET` | Returns the live grid topology: `cluster_size`, `leader`, and per-node partition bitmasks plus the captured node IP when known. |
 
 ### Example Usage (cURL)
 
@@ -260,6 +333,28 @@ curl http://localhost:8080/sub/ticker_btc/0
 **Consume a batch of 50 messages (New!):**
 ```bash
 curl --output - http://localhost:8080/batch/ticker_btc/0/50
+```
+
+**Discover the live grid topology:**
+```bash
+curl -s http://localhost:8080/meta
+# {"cluster_size":2,"leader":2,"nodes":[{"id":1,"part":5,"ip":"172.31.0.11"},{"id":2,"part":2,"ip":"172.31.0.12"}]}
+```
+
+**Readiness probe:**
+```bash
+curl -i http://localhost:8080/ready
+# HTTP/1.1 200 OK          (body: OK)   while serving traffic
+# HTTP/1.1 503 Service Unavailable      (body: NOT READY) while booting or draining
+```
+
+**Foreign partition fallback (307):**
+```bash
+curl -i -X POST -H "X-Roca-Key: ForeignKey" -d "payload" \
+  http://localhost:8080/pub/ticker_btc
+# HTTP/1.1 307 Temporary Redirect
+# Location: http://<live-owner-ip>:8080/pub/ticker_btc
+# (falls back to ROCK_REDIRECT_IP:ROCK_REDIRECT_PORT when no owner is known)
 ```
 
 ---
@@ -305,9 +400,70 @@ This mathematical certainty is why a consumer can jump to message `5,000,000` ex
 
 ## 🏗️ Horizontal Scaling (Cluster Mode)
 
-**La Roca** follows a **Shared-Nothing Architecture**. Each instance is a completely independent "cell" that owns its RAM and local storage. To scale to millions of concurrent topics and Terabytes of throughput, we delegate coordination to a high-performance proxy (**Envoy**) using **Consistent Hashing**.
+**La Roca** follows a **Shared-Nothing Architecture**. Each instance owns its
+RAM and local storage. Starting with **v1.5.0**, the engine also ships a native
+**Distributed Grid**: a UDP control plane (`:8081`), a 4KB `topics/cluster.idx`
+memory map, a deterministic Raft-Lite FSM, and a client-facing `GET /meta`
+topology endpoint. No Envoy, ZooKeeper, or etcd is required for routing.
 
-### 🎡 Topic-Based Consistent Hashing
+### 🛰️ Native Distributed Grid (v1.5.0)
+The binary now runs two planes inside the same single-threaded epoll reactor:
+
+1. **Control plane:** Nodes exchange 16-byte heartbeats
+   `[NodeID][Epoch][Flags][Partitions]`. The highest live `NodeID` becomes the
+   Topology Leader, marks failed peers dead after `FAILOVER_TIMEOUT`, and
+   broadcasts authoritative partition assignments. Followers commit each
+   packet with a single 16-byte store at `NodeID * 16`.
+2. **Data plane:** Smart clients call `GET /meta`, hash their key locally, and
+   connect directly to the owning node. A request that lands on the wrong node
+   receives `307 Temporary Redirect` with the correct `Location`; the payload
+   is never proxied.
+
+```bash
+# Node 1
+docker run -d --name roca-1 -p 8080:8080 -p 8081:8081/udp \
+  -e ROCK_NODE_ID=1 -e ROCK_PEERS=172.31.0.12 roca:1.5.0
+
+# Node 2
+docker run -d --name roca-2 -p 8082:8080 -p 8083:8081/udp \
+  -e ROCK_NODE_ID=2 -e ROCK_PEERS=172.31.0.11 roca:1.5.0
+
+curl -s http://localhost:8080/meta
+```
+
+`ROCK_PEERS` accepts numeric IPv4 addresses (`ip` or `ip:port`). For
+Kubernetes-native scaling, leave `ROCK_PEERS` empty and set
+`ROCK_DNS_NAME=<headless-service-fqdn>`: the engine resolves the current pod
+set with a raw zero-libc DNS `A` query at boot and re-reconciles the peer list
+every `PEER_RECONCILE_MS` (5s), absorbing scale-up and scale-down events
+without restarting any replica. The StatefulSet identity comes from the
+Downward API (`ROCK_POD_NAME=la-roca-engine-N` -> `node_id=N`), keeping the
+highest-NodeID election stable across reschedules. Partition ownership is a
+32-bit bitmask, so `"part":5` means partitions 0 and 2.
+
+#### 🛑 Day-2 Operations (K8s-native)
+* **Graceful shutdown:** `SIGTERM`/`SIGINT` are blocked at boot and delivered
+  as a synchronous `signalfd` epoll event. The engine stops accepting, drains
+  in-flight requests (2s deadline), flushes every `mmap` with `msync(MS_SYNC)`
+  and exits with code 0 — StatefulSet scale-down never hits the 30s
+  `SIGKILL` timeout.
+* **Readiness probe:** point the chart's `readinessProbe` at `GET /ready`.
+  It flips to 200 only after the storage and control plane are initialized,
+  and back to 503 the instant draining begins, so endpoints are cut cleanly.
+* **Liveness probe:** keep it on `GET /live` (event-loop responsiveness).
+
+#### 🚀 Quick Scaled Cluster (Docker Compose)
+To start a 3-node scaled grid out of the box with Gossip control plane and zero-hop routing configured:
+
+```bash
+docker compose -f docker-compose.grid.yaml up -d
+curl -s http://localhost:18081/meta
+```
+
+### 🎡 Optional L7 Front-Proxy (Consistent Hashing)
+For legacy deployments that prefer a load balancer, each instance can still be
+treated as an independent cell. The proxy below is optional; native `/meta`
+routing already removes the proxy from the hot path.
 Routing is performed by hashing the `topic_name` extracted from the URI. This ensures that all operations for a specific topic (`PUB`, `SUB`, `MPUB`, `BATCH`) **always** land on the same physical node, maintaining sequence integrity without requiring cross-node synchronization.
 
 
@@ -450,6 +606,11 @@ Because this engine is built with a **Zero-Allocation, libc-free architecture**,
 - [x] **Multi-Publish (`/mpub`) Batched Ingestion**
 - [x] **Stream Processing Readiness (Hardware-Aligned Routing Keys)**
 - [x] **Zero-Copy `sys_sendfile` Delivery** (`/sub` bypasses user-space payload copy)
+- [x] **Distributed Grid (v1.5.0):** dynamic `/meta` (with live node IPs), 307
+      redirects from the live partition owner, UDP heartbeats, `cluster.idx`,
+      Raft-Lite election/failover, zero-libc DNS peer discovery, pod-ordinal
+      node identity, dynamic peer reconciliation, graceful `signalfd` shutdown
+      and the `/ready` readiness probe
 - [ ] **HTTP/1.1 Keep-Alive & Epoll Persistence** (Bypass TCP 3-way handshake & `sys_close` overhead)
 - [ ] JIT Stream Processor (Wasm/eBPF integration)
 - [ ] Asynchronous DMA Worker via `io_uring`

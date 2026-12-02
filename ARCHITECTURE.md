@@ -120,11 +120,171 @@ graph LR
 
 ---
 
-## 4. Engineering with an "Alien" Junior (The AI Methodology)
+## 4. The Distributed Grid (v1.5.0)
+
+v1.5.0 adds horizontal topology management without a proxy, an external
+consensus store, or a single dynamic allocation. Both planes share the same
+single-threaded `epoll` reactor.
+
+### 4.1 The Control Plane: 16-Byte Heartbeats & `cluster.idx`
+
+Each node opens a non-blocking UDP socket bound to `ROCK_GOSSIP_PORT` (default
+`8081`) and registers it in the master epoll tree. Peers come either from
+`ROCK_PEERS` (static numeric IPv4 list, Docker Compose deployments) or from
+zero-libc DNS discovery of the headless Kubernetes service (see §4.5). Every
+`HEARTBEAT_INTERVAL_MS` (100ms) the node unicasts a fixed 16-byte frame:
+
+```text
+[NodeID u32][Epoch u32][Flags u32][Partitions u32]
+                              │           └─ 32-bit ownership bitmask
+                              ├─ ALIVE | LEADER | AUTHORITATIVE
+                              └─ monotonic sender sequence
+```
+
+`topics/cluster.idx` is a 4KB `MAP_SHARED` file. Because `NodeID ∈ [0,255]`,
+the receive path commits a heartbeat with one unaligned 16-byte store
+(`movdqu`) at `NodeID * 16`. There is no JSON, no hash map, and no lock on the
+UDP path. Liveness timestamps are kept in a separate 256-entry array so the raw
+wire frame remains byte-for-byte intact for tests and debugging.
+
+The reactor drains at most `GOSSIP_DRAIN_MAX` datagrams per epoll notification
+before returning to TCP, preventing a UDP flood from starving the data plane.
+
+Every accepted heartbeat is also a **source-address capture**: `recvfrom` fills
+a `sockaddr_in` scratch and the sender's IPv4 is committed into
+`node_addrs[NodeID]` (an address registry indexed by `node_id`, with the
+data-plane port baked in). Authoritative topology frames are excluded from the
+capture because they carry a foreign slot id — only plain beacons prove where a
+node lives.
+
+### 4.2 Raft-Lite: Deterministic Election & Failover
+
+The FSM (`raft_fsm.asm`) runs once per epoll cycle after a single
+`CLOCK_MONOTONIC` sample. Its policy is intentionally simpler than full Raft:
+
+1. **Election:** if no leader heartbeat arrives within `ELECTION_TIMEOUT_MS`
+   (500ms), the node scans `cluster.idx` and the highest recent `NodeID`
+   becomes `LEADER`. Ties cannot happen because IDs are unique.
+2. **Supremacy:** a leader steps down if a higher `NodeID` is alive and recent,
+   so a late-booting high-ID node wins without an election storm.
+3. **Failover:** the leader marks any peer with no heartbeat for
+   `FAILOVER_TIMEOUT_MS` (1000ms) as dead, immediately evacuates its partition
+   bits to the next alive node, then runs a deterministic rebalance
+   (`partition P -> P-th alive NodeID`) and broadcasts authoritative frames.
+4. **Follower duty:** any `LEADER` frame resets the election timer and forces
+   `FOLLOWER`; `AUTHORITATIVE` frames overwrite the local `cluster.idx` slot
+   in O(1).
+
+### 4.3 The Data Plane: `/meta` and 307 Redirects
+
+`GET /meta` is intercepted by a 64-bit L1 comparison in `parse_http_request` and
+never reaches the topic parser. `meta_json.asm` scans the map twice: once to
+count live nodes, once to serialize them with a custom `uint32 -> ASCII`
+routine into a fixed `.bss` buffer (`META_BODY_SIZE`). The HTTP header contains
+a four-digit zero-padded `Content-Length` placeholder that is overwritten in
+place, so no string shifting or heap allocation is needed. Each node entry also
+carries the IP captured into `node_addrs` by the gossip receive path, so a
+Smart Client can route directly after one topology fetch:
+
+```json
+{"cluster_size":2,"leader":2,"nodes":[{"id":1,"part":5,"ip":"172.31.0.11"},{"id":2,"part":2,"ip":"172.31.0.12"}]}
+```
+
+When a `pub`/`sub` key begins with `F` (the Story 1.2 foreign-partition
+simulation), `route_api.asm` delegates to `handle_redirect.asm`. The handler
+first resolves the **live partition owner** with `find_foreign_owner` — the
+lowest ALIVE node (not self) owning a partition bit the local node does not
+own — and formats its registry IP for the `Location: http://<owner>:8080<uri>`
+header, assembling the response in a bounded 4KB scratchpad with `rep movsb`.
+When no foreign owner exists (single node, or the node owns every partition)
+the redirect falls back to the static `ROCK_REDIRECT_IP:ROCK_REDIRECT_PORT`.
+URIs beyond `REDIRECT_MAX_URI` are rejected with `414 URI Too Long` before any
+overflow. The handler always closes the socket, preserving file-descriptor
+hygiene.
+
+```mermaid
+graph LR
+    C[Smart Client] -->|GET /meta| N1[Node 1]
+    C -->|hash key -> direct TCP| N2[Node 2]
+    C -.->|wrong node| N1
+    N1 -.->|307 Location| C
+    N1 <-->|UDP heartbeat :8081| N2
+    N1 --- M1[(cluster.idx 4KB)]
+    N2 --- M2[(cluster.idx 4KB)]
+```
+
+### 4.4 Multi-Node Testing & Scaled Grid Orchestration
+
+To validate the scaled service under real conditions without polluting the host,
+La Roca uses two Docker-native facilities (`AGENTS.md` compliant):
+
+1. **`docker-compose.grid.yaml`:** Orchestrates a deterministic 3-node cluster
+   (`172.31.77.101`–`103`) with gossiping, isolated subnets, and mapped debug ports.
+2. **`test_scaled_cluster_e2e.py`:** An automated 5-phase test suite verifying
+   unanimous highest-ID leader election, dynamic partition redistribution, 307
+   zero-hop redirects, and sub-second leader failover upon node eviction.
+
+### 4.5 Kubernetes-Native Scaling: DNS, Pod Identity & Reconciliation
+
+The grid needs no static topology. Three zero-allocation mechanisms make the
+binary StatefulSet-native:
+
+1. **Zero-libc DNS discovery (`dns_resolve.asm` + `dns_wire.asm` + `dns_conf.asm`).**
+   When `ROCK_PEERS` is empty and `ROCK_DNS_NAME` is set, the engine builds a
+   raw DNS `A` query (12-byte header, `RD=1`, `QDCOUNT=1`, length-prefixed
+   labels) in a fixed `.bss` buffer and exchanges it over UDP with a bounded
+   cycle: `SO_RCVTIMEO` 2s, two attempts with a 250ms backoff. The bounded
+   answer parser extracts up to `MAX_PEERS` IPv4 records, skipping CNAME/AAAA
+   records and compression pointers; malformed responses are dropped without
+   ever over-reading. The resolver address comes from `ROCK_DNS_SERVER` or the
+   first `nameserver` in `/etc/resolv.conf`. The same socket cycle also
+   captures the node's own source IP via `connect` + `getsockname` (used to
+   keep `self` out of the peer table).
+
+2. **Pod-ordinal identity (`node_identity.asm` + `pod_ordinal.asm`).** The
+   chart injects `ROCK_POD_NAME` through the Downward API; a pure right-to-left
+   decimal-run parser extracts the trailing ordinal (`la-roca-engine-7` -> 7)
+   so each replica boots with a stable `node_id` (and therefore a stable
+   `cluster.idx` slot at `NodeID * 16`). Explicit `ROCK_NODE_ID` keeps
+   precedence for Docker Compose grids; invalid names warn and fall back to
+   `DEFAULT_NODE_ID`.
+
+3. **Dynamic peer reconciliation (`peer_reconcile.asm`).** Every
+   `PEER_RECONCILE_MS` (5000ms) the reactor idle path re-issues the DNS query
+   into a scratch table and diffs it against `peer_addrs`: keeps
+   still-resolving peers, appends newly-seen IPs, drops vanished ones, always
+   excluding self. A no-op diff rewrites nothing (election state stays
+   untouched); on a real diff the validated table is copied and `peer_count`
+   is published last, so heartbeat TX only ever observes a complete
+   `sockaddr_in`.
+
+### 4.6 Lifecycle: `signalfd` Shutdown & Readiness Gating
+
+Day-2 operations are synchronous by design — no POSIX signal handlers, which
+are unsafe in pure Assembly:
+
+* **Graceful shutdown (`signal_shutdown.asm`).** At boot the engine blocks
+  `SIGTERM`/`SIGINT` with `rt_sigprocmask` and converts them into a readable
+  file descriptor via `signalfd4` registered in the master epoll tree. When the
+  event fires, the handler clears `engine_ready_flag`, closes the TCP listener,
+  and keeps pumping client sockets until the epoll goes idle or a 2s deadline
+  expires. Then it flushes every topic `mmap` plus `cluster.idx` with
+  `msync(MS_SYNC)` and terminates via `exit_group(0)` — no 30s `SIGKILL`
+  timeout, no torn headers.
+* **Readiness probe (`handle_ready.asm`).** `GET /ready` is intercepted in L1
+  (the same 64-bit-mask technique as the router) and answers from two static
+  `.data` strings: `200 OK` while `engine_ready_flag == 1`, `503 Service
+  Unavailable` while booting or draining. Kubernetes can therefore route
+  traffic only to fully initialized pods and cut endpoints the instant
+  draining starts, while `/live` keeps reporting bare event-loop liveness.
+
+---
+
+## 5. Engineering with an "Alien" Junior (The AI Methodology)
 
 Building a production-ready HTTP Router and Lock-Free Ring Buffer in pure x86_64 Assembly in 2026 is often dismissed as a "lost art." **La Roca** resurrected this discipline through a symbiotic methodology: pairing a Senior Systems Architect with a high-reasoning AI agent. The AI was treated strictly as an "Alien Junior"—a high-speed instruction synthesizer operating under uncompromising architectural constraints.
 
-### 4.1 System V ABI Strictness & Stack Shields
+### 5.1 System V ABI Strictness & Stack Shields
 
 To eliminate the "algorithmic drift" common in LLM-generated code, we enforced rigid register topology. However, Assembly is unforgiving. During the v1.3.0 Stream Processing upgrade, a critical System V AMD64 ABI violation occurred: the 5th parameter (`r8` - Dest Key Buffer) clobbered the `mmap` base pointer.
 
@@ -132,7 +292,7 @@ This was solved through strict **Tactical Stack Shielding**, re-pinning base poi
 
 A second ABI bug surfaced under concurrency stress: in the `/mpub` epilogue, the stack-pointer fix-up (`add rsp, 32`) was emitted *before* the `pop` sequence, so the callee-saved registers (`r12`–`r15`, `rbx`) were restored from the wrong offsets. The engine hung — the event loop stayed alive but stopped answering. The fix moved the `add rsp, 32` *after* the pops, matching the convention of every other handler. The canonical pins for each register across `syscall`/`call` boundaries are documented in `docs/REGISTER_TOPOLOGY.md`.
 
-### 4.2 Security Hardening & Fuzzing
+### 5.2 Security Hardening & Fuzzing
 
 In the absence of a high-level compiler’s safety nets, we relied on a brutal **Test-Driven Assembly** workflow to catch memory violations before they reached the disk.
 
@@ -142,7 +302,7 @@ In the absence of a high-level compiler’s safety nets, we relied on a brutal *
 
 ---
 
-## 5. Future Horizons: The BlockMaker Roadmap
+## 6. Future Horizons: The BlockMaker Roadmap
 
 La Roca is designed to be the circulatory system of a high-performance microservices architecture. Our roadmap focuses on expanding hardware-level capabilities while maintaining our strictly minimal footprint:
 
@@ -158,7 +318,7 @@ La Roca is designed to be the circulatory system of a high-performance microserv
 
 * **Design & Architecture:** Fernando Ezequiel Mancuso
 * **Organization:** [BlockmakerCompany](https://github.com/BlockmakerCompany)
-* **Release:** March 2026 | v1.4.0
+* **Release:** November 2026 | v1.5.0 (Distributed Grid)
 * **Inquiries:** For industrial integration or low-level consulting, reach out via [GitHub Issues](https://github.com/BlockmakerCompany/la-roca-pubsub/issues).
 
 > *"The best way to understand how a computer works is to stop asking the operating system for permission and start giving it orders."*

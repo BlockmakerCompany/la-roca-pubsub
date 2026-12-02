@@ -71,3 +71,13 @@
 %macro DO_SYS_MMAP 6
     SYSCALL SYS_MMAP, %1, %2, %3, %4, %5, %6
 %endmacro
+
+; DO_SYS_RECVFROM fd, buf, len, flags, src_addr, addrlen
+%macro DO_SYS_RECVFROM 6
+    SYSCALL SYS_RECVFROM, %1, %2, %3, %4, %5, %6
+%endmacro
+
+; DO_SYS_SENDTO fd, buf, len, flags, dest_addr, addrlen
+%macro DO_SYS_SENDTO 6
+    SYSCALL SYS_SENDTO, %1, %2, %3, %4, %5, %6
+%endmacro

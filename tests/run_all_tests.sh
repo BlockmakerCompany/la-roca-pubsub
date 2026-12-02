@@ -46,7 +46,12 @@ run_suite "tests/test_e2e.sh"                "Functional & Mmap Logic"
 run_suite "tests/test_security.sh"           "Security Hardening & Protocol"
 run_suite "tests/test_stability.sh"          "Post-Stress Stability (Concurrent Hammer)"
 
-# --- 2. Optional Stress Testing (Go Benchmark) ---
+# --- 2. Distributed Grid Acceptance (v1.5.0) ---
+if [[ "${SKIP_GRID:-0}" != "1" ]]; then
+    run_suite "tests/grid/run_grid_tests.sh" "v1.5.0 Distributed Grid"
+fi
+
+# --- 3. Optional Stress Testing (Go Benchmark) ---
 if [[ "$1" == "--stress" ]]; then
     echo -e "\n${BOLD}${BLUE}🔥 Starting High-Frequency Stress Test Session...${NC}"
 
