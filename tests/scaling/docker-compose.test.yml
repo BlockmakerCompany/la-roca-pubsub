@@ -1,0 +1,27 @@
+# =============================================================================
+# Scaling suite integration harness (project name: laroca-test).
+# Every engine process runs inside Docker; host processes are short-lived
+# clients only (see AGENTS.md). Ports are assigned dynamically by the kernel.
+# =============================================================================
+services:
+  engine:
+    image: ${ENGINE_IMAGE:-la-roca-pubsub:2.0.0-test}
+    container_name: laroca-scaling-engine
+    # Files created in the bind-mounted data dir stay host-owned so the test
+    # driver can read the .idx offsets between boots.
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    ports:
+      - "127.0.0.1::8080"
+    environment:
+      ROCK_MSG_SIZE: ${ROCK_MSG_SIZE:-256}
+      ROCK_MAX_MSGS: ${ROCK_MAX_MSGS:-262143}
+      ROCK_KEY_SIZE: ${ROCK_KEY_SIZE:-16}
+      ROCK_WORKERS: ${ROCK_WORKERS:-}
+      ROCK_WORKER_ID: ${ROCK_WORKER_ID:-}
+      ROCK_CPU_CORE: ${ROCK_CPU_CORE:-}
+      ROCK_RETENTION_MODE: ${ROCK_RETENTION_MODE:-}
+      ROCK_MAX_TOPIC_BYTES: ${ROCK_MAX_TOPIC_BYTES:-}
+    volumes:
+      - "${TOPICS_DIR:-./data}:/app/topics"
+    command: ${ENGINE_CMD:-/app/micro-pubsub}
+    restart: "no"

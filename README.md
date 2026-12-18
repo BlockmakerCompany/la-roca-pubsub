@@ -129,9 +129,11 @@ Modern message brokers (Kafka, RabbitMQ, Pulsar) are incredible tools, but they 
 │   ├── corpus/                      # AFL++ seed inputs (valid + malformed)
 │   └── run_all_tests.sh             # Master pipeline orchestrator
 ├── docs/
+│   ├── CONCRETE_INTEGRATION.md # Produce/consume through the Concrete SHM bridge
 │   ├── REGISTER_TOPOLOGY.md    # Canonical register pins across syscall/call boundaries
 │   ├── TESTING.md              # Host-vs-Docker test boundary and grid recipes
 │   └── INTERNAL_ROADMAP.md     # Internal engineering roadmap
+├── examples/concrete/          # Docker Compose + Helm integration samples (sidecar)
 ├── Makefile                    # Toolchain configuration (NASM + LD)
 ├── docker-compose.yaml         # Single-node ecosystem simulation
 ├── docker-compose.grid.yaml    # 3-Node Distributed Grid scaled cluster
@@ -296,6 +298,15 @@ afl-fuzz -i tests/corpus -o tests/findings -V 300 -- ./bin/fuzz_parser_afl
 
 > **Note:** Because the engine bypasses `libc` and uses a zero-allocation event loop, you will likely saturate your local network loopback interface before maxing out the CPU.
 
+### 7. Load & Benchmark Suite
+Reproducible throughput/latency runs for the standalone engine, the 4-worker
+`SO_REUSEPORT` node and the Concrete bridge (real sidecar, shared slab):
+```bash
+./tests/load/run_benchmarks.sh
+```
+Methodology, hardware fingerprint, results and the comparison with market
+tools live in [`BENCHMARK.md`](BENCHMARK.md).
+
 ---
 
 ## 📡 API Reference
@@ -422,11 +433,11 @@ The binary now runs two planes inside the same single-threaded epoll reactor:
 ```bash
 # Node 1
 docker run -d --name roca-1 -p 8080:8080 -p 8081:8081/udp \
-  -e ROCK_NODE_ID=1 -e ROCK_PEERS=172.31.0.12 roca:1.5.0
+  -e ROCK_NODE_ID=1 -e ROCK_PEERS=172.31.0.12 roca:2.0.0
 
 # Node 2
 docker run -d --name roca-2 -p 8082:8080 -p 8083:8081/udp \
-  -e ROCK_NODE_ID=2 -e ROCK_PEERS=172.31.0.11 roca:1.5.0
+  -e ROCK_NODE_ID=2 -e ROCK_PEERS=172.31.0.11 roca:2.0.0
 
 curl -s http://localhost:8080/meta
 ```
@@ -451,6 +462,24 @@ highest-NodeID election stable across reschedules. Partition ownership is a
   It flips to 200 only after the storage and control plane are initialized,
   and back to 503 the instant draining begins, so endpoints are cut cleanly.
 * **Liveness probe:** keep it on `GET /live` (event-loop responsiveness).
+
+#### 🧵 Multi-Worker on a Single Host
+Run N independent single-threaded processes against the same data directory and
+let the kernel distribute TCP connections with `SO_REUSEPORT`:
+
+```bash
+ROCK_WORKERS=4 ROCK_WORKER_ID=0 ./micro-pubsub &        # owns UDP :8081 + Raft
+ROCK_WORKERS=4 ROCK_WORKER_ID=1 ROCK_CPU_CORE=1 ./micro-pubsub &
+```
+
+Worker 0 alone owns the control plane; siblings map `cluster.idx` read-only and
+skip boot recovery. They discover topics lazily on registry misses.
+
+#### 📈 Dynamic Growth (`ROCK_RETENTION_MODE=grow`)
+Append-only topics expand with `ftruncate` + `mremap` at 90% slot utilization,
+up to `ROCK_MAX_TOPIC_BYTES`; past the ceiling publishes answer
+`507 Insufficient Storage`. Grow mode is strictly single-worker (mremap
+invalidates sibling VMAs).
 
 #### 🚀 Quick Scaled Cluster (Docker Compose)
 To start a 3-node scaled grid out of the box with Gossip control plane and zero-hop routing configured:
@@ -611,6 +640,11 @@ Because this engine is built with a **Zero-Allocation, libc-free architecture**,
       Raft-Lite election/failover, zero-libc DNS peer discovery, pod-ordinal
       node identity, dynamic peer reconciliation, graceful `signalfd` shutdown
       and the `/ready` readiness probe
+- [x] **Storage & Scaling (v2.0.0):** 256 B versioned Topic Header (`LRC2`),
+      exact-length CRC32C slots, W3C trace propagation, the Concrete SHM
+      bridge, persistent consumer-group offsets (`X-Roca-Group`),
+      `SO_REUSEPORT` multi-worker scaling with `ROCK_CPU_CORE` pinning, and
+      `mremap` dynamic growth (`ROCK_RETENTION_MODE=grow` + `507` backpressure)
 - [ ] **HTTP/1.1 Keep-Alive & Epoll Persistence** (Bypass TCP 3-way handshake & `sys_close` overhead)
 - [ ] JIT Stream Processor (Wasm/eBPF integration)
 - [ ] Asynchronous DMA Worker via `io_uring`

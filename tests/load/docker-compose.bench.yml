@@ -1,0 +1,72 @@
+# =============================================================================
+# Load / benchmark harness (project name: laroca-bench).
+#
+# Every engine and Concrete process runs inside Docker; the host only runs the
+# short-lived load generator (see AGENTS.md). Ports are assigned dynamically by
+# the kernel, so an orphaned container can never collide with a new run.
+#
+#   engine           single-worker engine (scratch image)
+#   concrete         real Concrete sidecar sharing engine's netns + /dev/shm
+#   engine-workers   4 SO_REUSEPORT workers (Alpine wrapper image)
+#
+# /dev/shm is bind-mounted from a host work directory so the harness can
+# pre-create the 4096-byte concrete.data slab and inspect it between runs.
+# =============================================================================
+name: laroca-bench
+
+services:
+  engine:
+    image: ${ENGINE_IMAGE:-la-roca-pubsub:bench}
+    container_name: laroca-bench-engine
+    # Files created in the bind-mounted data dir stay host-owned.
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    ports:
+      - "127.0.0.1::8080"
+      - "127.0.0.1::8081/udp"
+    environment:
+      ROCK_MSG_SIZE: ${ROCK_MSG_SIZE:-256}
+      ROCK_MAX_MSGS: ${ROCK_MAX_MSGS:-262143}
+      ROCK_KEY_SIZE: ${ROCK_KEY_SIZE:-16}
+      # Concrete bridge (Epic 3) + Grid control plane (Epic 5).
+      ROCK_CONCRETE_ENABLED: ${ROCK_CONCRETE_ENABLED:-0}
+      CONCRETE_PORT: ${CONCRETE_PORT:-9090}
+      ROCK_CONCRETE_INGRESS_TOPIC: ${ROCK_CONCRETE_INGRESS_TOPIC:-}
+      ROCK_CONCRETE_GRID: ${ROCK_CONCRETE_GRID:-0}
+      ROCK_NODE_ID: ${ROCK_NODE_ID:-0}
+      ROCK_REDIRECT_IP: ${ROCK_REDIRECT_IP:-127.0.0.1}
+    volumes:
+      - "${TOPICS_DIR:-./data}:/app/topics"
+      - "${SHM_DIR:-./shm}:/dev/shm"
+    restart: "no"
+
+  concrete:
+    image: ${CONCRETE_IMAGE:-blockmaker/concrete:v2.0.0}
+    container_name: laroca-bench-concrete
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    # Same network namespace as the engine: the 127.0.0.1 wake-up datagram
+    # (CONCRETE_PORT + 1) reaches the sidecar exactly like in a pod.
+    network_mode: "service:engine"
+    depends_on:
+      - engine
+    environment:
+      CONCRETE_PORT: ${CONCRETE_PORT:-9090}
+      CONCRETE_SHM: /dev/shm/concrete.data
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+    restart: "no"
+
+  engine-workers:
+    image: ${WORKERS_IMAGE:-la-roca-pubsub:bench-workers}
+    container_name: laroca-bench-engine-workers
+    user: "${HOST_UID:-0}:${HOST_GID:-0}"
+    ports:
+      - "127.0.0.1::8080"
+      - "127.0.0.1::8081/udp"
+    environment:
+      ROCK_WORKERS: "4"
+      ROCK_MSG_SIZE: ${ROCK_MSG_SIZE:-256}
+      ROCK_MAX_MSGS: ${ROCK_MAX_MSGS:-262143}
+      ROCK_KEY_SIZE: ${ROCK_KEY_SIZE:-16}
+    volumes:
+      - "${TOPICS_DIR:-./data}:/app/topics"
+    restart: "no"

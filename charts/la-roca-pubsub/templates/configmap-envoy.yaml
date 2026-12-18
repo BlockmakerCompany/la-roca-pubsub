@@ -1,7 +1,10 @@
+{{- if .Values.envoy.enabled }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-envoy-config
+  name: {{ include "la-roca-pubsub.fullname" . }}-envoy-config
+  labels:
+    {{- include "la-roca-pubsub.labels" . | nindent 4 }}
 data:
   envoy.yaml: |
     static_resources:
@@ -44,5 +47,6 @@ data:
                   - endpoint:
                       address:
                         socket_address:
-                          address: {{ .Release.Name }}-headless.{{ .Release.Namespace }}.svc.cluster.local
+                          address: {{ include "la-roca-pubsub.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local
                           port_value: 8080
+{{- end }}

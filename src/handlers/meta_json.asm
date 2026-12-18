@@ -35,6 +35,7 @@ extern u32_itoa
 extern cluster_idx_ptr
 extern leader_id
 extern format_node_ip
+extern concrete_grid_meta_fields
 
 section .data
     json_prefix     db '{"cluster_size":'
@@ -147,6 +148,11 @@ build_meta_json:
     add rax, qword [cluster_idx_ptr]
     mov eax, dword [rax + HB_PARTITIONS]
     call u32_itoa
+
+    ; Epic 5: live Grid state/lag/util straight from Concrete SHM.
+    mov esi, r14d
+    call concrete_grid_meta_fields
+    mov rdi, rax
 
     ; Story 1.9: expose the live registry address of this node, when known.
     mov rbx, rdi                ; cursor survives the formatter call

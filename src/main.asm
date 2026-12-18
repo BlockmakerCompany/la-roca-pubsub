@@ -44,7 +44,7 @@ extern reactor_run
 extern engine_ready_flag
 
 section .data
-    msg_boot        db "La Roca Micro-PubSub v1.5.0 Grid: TCP :8080 | UDP gossip", 10
+    msg_boot        db "La Roca Micro-PubSub v2.0.0: TCP :8080 | UDP gossip", 10
     msg_boot_l      equ $ - msg_boot
 
     msg_err_boot    db "FATAL: Distributed Grid bootstrap failed.", 10

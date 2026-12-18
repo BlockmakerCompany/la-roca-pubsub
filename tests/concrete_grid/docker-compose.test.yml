@@ -1,0 +1,90 @@
+# =============================================================================
+# Concrete Grid integration harness (project name: laroca-test).
+#
+# Every engine process runs inside Docker; host processes are short-lived
+# drivers only (see AGENTS.md). Nodes share one /dev/shm/concrete.data slab
+# (the Concrete mesh) but keep independent topics/ directories, so each
+# cluster.idx is local and peer discovery must come from the Grid slots.
+# Ports are assigned dynamically by the kernel.
+# =============================================================================
+x-engine: &engine
+  image: ${ENGINE_IMAGE:-la-roca-pubsub:2.1.0-test}
+  user: "${HOST_UID:-0}:${HOST_GID:-0}"
+  restart: "no"
+  environment: &engine_env
+    ROCK_CONCRETE_ENABLED: "1"
+    ROCK_CONCRETE_GRID: "${ROCK_CONCRETE_GRID:-1}"
+    ROCK_CONCRETE_GRID_MS: "${ROCK_CONCRETE_GRID_MS:-10}"
+    ROCK_GRID_STALE_MS: "${ROCK_GRID_STALE_MS:-5000}"
+    ROCK_CONCRETE_APP_MAX_BLOCK: "${ROCK_CONCRETE_APP_MAX_BLOCK:-47}"
+    ROCK_CONCRETE_INGRESS_TOPIC: "${ROCK_CONCRETE_INGRESS_TOPIC:-}"
+    CONCRETE_PORT: "${CONCRETE_PORT:-9090}"
+    ROCK_MAX_MSGS: "${ROCK_MAX_MSGS:-262143}"
+    ROCK_MSG_SIZE: "${ROCK_MSG_SIZE:-256}"
+    ROCK_PARTITIONS: "${ROCK_PARTITIONS:-3}"
+  volumes:
+    - "${SHM_DIR:-./shm}:/dev/shm"
+
+services:
+  node0:
+    <<: *engine
+    container_name: laroca-grid-node0
+    ports:
+      - "127.0.0.1::8080"
+    environment:
+      <<: *engine_env
+      ROCK_NODE_ID: "0"
+      ROCK_REDIRECT_IP: "${NODE0_IP:-10.10.0.10}"
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+      - "${NODE0_TOPICS:-./data0}:/app/topics"
+
+  node1:
+    <<: *engine
+    container_name: laroca-grid-node1
+    ports:
+      - "127.0.0.1::8080"
+    environment:
+      <<: *engine_env
+      ROCK_NODE_ID: "1"
+      ROCK_REDIRECT_IP: "${NODE1_IP:-10.10.0.11}"
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+      - "${NODE1_TOPICS:-./data1}:/app/topics"
+
+  node2:
+    <<: *engine
+    container_name: laroca-grid-node2
+    ports:
+      - "127.0.0.1::8080"
+    environment:
+      <<: *engine_env
+      ROCK_NODE_ID: "2"
+      ROCK_REDIRECT_IP: "${NODE2_IP:-10.10.0.12}"
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+      - "${NODE2_TOPICS:-./data2}:/app/topics"
+
+  node3:
+    <<: *engine
+    container_name: laroca-grid-node3
+    ports:
+      - "127.0.0.1::8080"
+    environment:
+      <<: *engine_env
+      ROCK_NODE_ID: "3"
+      ROCK_REDIRECT_IP: "${NODE3_IP:-10.10.0.13}"
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+      - "${NODE3_TOPICS:-./data3}:/app/topics"
+
+  node_bad:
+    <<: *engine
+    container_name: laroca-grid-node-bad
+    environment:
+      <<: *engine_env
+      ROCK_NODE_ID: "${BAD_NODE_ID:-16}"
+      ROCK_REDIRECT_IP: "10.10.0.99"
+    volumes:
+      - "${SHM_DIR:-./shm}:/dev/shm"
+      - "${BAD_TOPICS:-./data_bad}:/app/topics"

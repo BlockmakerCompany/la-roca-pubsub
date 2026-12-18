@@ -37,7 +37,7 @@ extern redirect_ip
 extern redirect_ip_len
 extern redirect_port
 extern redirect_port_len
-extern find_foreign_owner
+extern concrete_grid_select_owner
 extern format_node_ip
 extern str_dp_port
 
@@ -121,8 +121,9 @@ handle_redirect:
     cmp r10, REDIRECT_MAX_URI
     ja .uri_too_long
 
-    ; 2. Resolve the Location target from the live topology (Story 1.9).
-    call find_foreign_owner
+    ; 2. Resolve the Location target from the live topology (Story 1.9),
+    ;    Grid-aware when Epic 5 is active (skips DRAINING/PRESSURE peers).
+    call concrete_grid_select_owner
     cmp rax, -1
     je .static_target
     mov rdi, rax

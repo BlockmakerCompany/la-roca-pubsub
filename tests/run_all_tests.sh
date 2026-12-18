@@ -46,7 +46,10 @@ run_suite "tests/test_e2e.sh"                "Functional & Mmap Logic"
 run_suite "tests/test_security.sh"           "Security Hardening & Protocol"
 run_suite "tests/test_stability.sh"          "Post-Stress Stability (Concurrent Hammer)"
 
-# --- 2. Distributed Grid Acceptance (v1.5.0) ---
+# --- 2. Storage Engine v2 Acceptance (Story 2.0: T2.0.1 - T2.0.4) ---
+run_suite "tests/storage_v2/run_storage_v2_tests.sh" "Storage Engine v2 (Phase 0)"
+
+# --- 3. Distributed Grid Acceptance (v1.5.0) ---
 if [[ "${SKIP_GRID:-0}" != "1" ]]; then
     run_suite "tests/grid/run_grid_tests.sh" "v1.5.0 Distributed Grid"
 fi

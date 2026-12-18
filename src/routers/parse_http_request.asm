@@ -116,6 +116,15 @@ parse_http_request:
     cmp r8, r9
     je .p_stats
 
+    ; Check for "/state/" (7 bytes: / s t a t e /). Shares "/stat" with
+    ; /stats; the 7th byte disambiguates before the block id is parsed.
+    mov r8, rax
+    mov r9, 0x00FFFFFFFFFFFFFF  ; 56-bit mask
+    and r8, r9
+    mov r9, 0x2F65746174732F    ; '/state/'
+    cmp r8, r9
+    je .p_state
+
     ; --- TOPIC-BASED GET ROUTES ---
     ; Check for "/sub/" (Prefix: 5 bytes)
     mov r8, rax
@@ -190,6 +199,10 @@ parse_http_request:
 .p_stats:
     AFL_EDGE 0x0008
     mov rax, ROUTE_STATS
+    jmp .p_exit
+.p_state:
+    AFL_EDGE 0x0013
+    mov rax, ROUTE_STATE
     jmp .p_exit
 .p_meta:
     AFL_EDGE 0x0012

@@ -14,9 +14,6 @@ section .text
     global registry_find_lower_bound
     global compare_keys
 
-    ENTRY_SIZE equ 32           ; 16 bytes (Name) + 8 bytes (Pointer) + 8 bytes (FD)
-    KEY_SIZE   equ 16           ; 16 bytes static string
-
 ; -----------------------------------------------------------------------------
 ; registry_find_lower_bound: Finds the first index where RegistryKey >= SearchKey.
 ; Input:  RDI = Pointer to 16-byte null-padded target name
@@ -51,7 +48,7 @@ registry_find_lower_bound:
     mov r9, rax
 
     ; --- STATIC OFFSET CALCULATION ---
-    imul rax, ENTRY_SIZE
+    imul rax, TOPIC_ENTRY_SIZE
     lea r12, [topic_registry + rax]
 
     lea rdi, [r12]
@@ -104,7 +101,7 @@ registry_find:
 
     ; --- STATIC OFFSET CALCULATION (Using R8 to avoid clobbering R12) ---
     mov rax, r9
-    imul rax, ENTRY_SIZE
+    imul rax, TOPIC_ENTRY_SIZE
     lea r8, [topic_registry + rax]
 
     push rdi
@@ -115,8 +112,8 @@ registry_find:
     jne .not_found              ; Keys didn't match exactly
 
     ; Found! Extract the Mmap pointer (offset +16) and FD (offset +24)
-    mov rax, [r8 + KEY_SIZE]
-    mov rdx, [r8 + KEY_SIZE + 8]
+    mov rax, [r8 + TOPIC_NAME_SIZE]
+    mov rdx, [r8 + TOPIC_NAME_SIZE + 8]
     jmp .exit
 
 .not_found:
@@ -134,7 +131,7 @@ compare_keys:
     push rcx
     push rsi
     push rdi
-    mov rcx, KEY_SIZE           ; Static key size = 16
+    mov rcx, TOPIC_NAME_SIZE           ; Static key size = 16
     cld
     repe cmpsb                  ; Hardware-accelerated byte comparison: [RSI] - [RDI]
     pop rdi

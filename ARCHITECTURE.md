@@ -280,6 +280,47 @@ are unsafe in pure Assembly:
 
 ---
 
+## 4.7 Storage Engine v2, Worker Plane & Dynamic Growth (v2.0.0)
+
+### Header v2 (256 bytes, disk authority)
+Every `<topic>.log` starts with a versioned header: `claim_seq` (+0),
+`msg_size` (+8), `max_messages` (+16), `key_size` (+24), magic `"LRC2"` (+32),
+version `2` (+36), `map_size` (+40), `committed_tail` (+48),
+`consumer_head` (+56) and `flags` (+64, bit 0 = append-only grow). Geometry is
+read per topic from this header, never from process-wide defaults, and v1 or
+corrupt files are rejected instead of reinterpreted.
+
+### Slot v2 and crash recovery
+Each slot carries a 73-byte preamble before the fixed-width key:
+`[Status:1][Seq:8][HasTrace:1][Traceparent:55][PayloadLen:4][CRC32C:4]`.
+The CRC32C (hardware SSE4.2 when available, scalar otherwise) covers
+`Seq..PayloadLen + Key + Payload`. Boot recovery scans `committed_tail` up to
+`claim_seq` with all workers quiesced, zeroing the first torn slot and
+reconciling both counters. `/sub` and `/batch` return the exact `PayloadLen`,
+and `traceparent` is echoed when the publisher supplied one.
+
+### Consumer groups (`<topic>.idx`)
+A companion 4KB file holds 512 groups x 8 bytes: the next unread sequence per
+group. `GET /sub/<topic>` (no sequence) with `X-Roca-Group: <0-511>` resumes a
+group; `GET /sub/<topic>/<seq>` with the header commits `seq + 1`. The offset
+advances only after a complete `sendfile` (at-least-once), and group 0 drives
+`consumer_head` backpressure.
+
+### Worker plane (`SO_REUSEPORT`)
+Several single-threaded processes can share TCP `:8080`; the kernel distributes
+connections. Worker 0 (`ROCK_WORKER_ID=0`) alone binds UDP `:8081` and runs the
+Raft-Lite FSM; siblings map `cluster.idx` read-only, skip boot recovery, and
+discover topics lazily on registry misses. `ROCK_CPU_CORE=<0-1023>` pins a
+worker with `sched_setaffinity`.
+
+### Dynamic growth (`ROCK_RETENTION_MODE=grow`)
+Grow topics use linear append-only addressing (`slot = 256 + seq * msg_size`),
+so changing the slot count never relocates historical messages. At 90% use,
+`hot_resize` runs `ftruncate` + `mremap(MREMAP_MAYMOVE)`, republishes the header
+geometry and resyncs the registry; past `ROCK_MAX_TOPIC_BYTES` publishes answer
+`507 Insufficient Storage`. Grow mode is strictly single-worker because
+`mremap` invalidates sibling VMAs.
+
 ## 5. Engineering with an "Alien" Junior (The AI Methodology)
 
 Building a production-ready HTTP Router and Lock-Free Ring Buffer in pure x86_64 Assembly in 2026 is often dismissed as a "lost art." **La Roca** resurrected this discipline through a symbiotic methodology: pairing a Senior Systems Architect with a high-reasoning AI agent. The AI was treated strictly as an "Alien Junior"—a high-speed instruction synthesizer operating under uncompromising architectural constraints.

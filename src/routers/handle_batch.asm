@@ -166,6 +166,8 @@ handle_batch:
     lea rdx, [rel batch_payload_buf]
     add rdx, rbx                ; Destination = Buffer + Current Offset
     ; RCX already contains the remaining buffer limit
+    xor r8d, r8d                ; No key destination: consume_message would
+                                ; otherwise rep movsb into a stale R8
 
     call consume_message        ; Wait-free read from Ring Buffer
 

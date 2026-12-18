@@ -33,9 +33,9 @@ section .data
     global rt_msg_size
     global rt_max_messages
     global rt_key_size
-    global MAX_TOPICS
     global boot_time
     global avx2_supported
+    global sse42_supported
 
     global node_id
     global gossip_port
@@ -53,14 +53,27 @@ section .data
     global redirect_port_len
     global default_redirect_ip
     global default_redirect_port
+    global worker_id
+    global worker_count
+    global cpu_core
+    global retention_grow
+    global max_topic_bytes
+    global concrete_grid_enabled
+    global concrete_app_max_block
+    global concrete_grid_ms
+    global grid_stale_ms
+    global concrete_grid_last_ms
+    global concrete_grid_epoch
+    global concrete_grid_pressure
+    global concrete_self_ipv4
 
     ; Default Geometry & Engine Limits
     rt_msg_size         dq 256
     rt_max_messages     dq 262143
     rt_key_size         dq 16
-    MAX_TOPICS          dq 8
     boot_time           dq 0
     avx2_supported      db 0
+    sse42_supported     db 0
 
     ; io_uring global state (Asynchronous DMA)
     global worker_uring_sq_ptr
@@ -89,6 +102,25 @@ section .data
     default_redirect_ip     db "127.0.0.1", 0
     default_redirect_port   db "8082", 0
 
+    ; --- Multi-worker scaling (Story 4.2) ---
+    worker_id               dq 0     ; ROCK_WORKER_ID: 0 owns the control plane
+    worker_count            dq 1     ; ROCK_WORKERS
+    cpu_core                dq -1    ; ROCK_CPU_CORE: -1 = no pinning
+
+    ; --- Dynamic growth (Story 4.3) ---
+    retention_grow          dq 0     ; ROCK_RETENTION_MODE=grow
+    max_topic_bytes         dq 1073741824  ; ROCK_MAX_TOPIC_BYTES (1 GiB)
+
+    ; --- Concrete Grid control plane (Epic 5) ---
+    concrete_grid_enabled   db 0     ; ROCK_CONCRETE_GRID=1
+    concrete_app_max_block  db CONCRETE_MAX_BLOCK ; clamped to 47 in Grid mode
+    concrete_grid_ms        dq GRID_DEFAULT_MS    ; ROCK_CONCRETE_GRID_MS
+    grid_stale_ms           dq GRID_STALE_MS_DEFAULT ; ROCK_GRID_STALE_MS
+    concrete_grid_last_ms   dq 0     ; last telemetry publication tick
+    concrete_grid_epoch     dq 0     ; monotonic heartbeat epoch
+    concrete_grid_pressure  db 0     ; latched PRESSURE (hysteresis 900/800)
+    concrete_self_ipv4      dd IPV4_LOOPBACK_BE ; ROCK_REDIRECT_IP parsed
+
 section .bss
     global server_fd
     global epoll_fd
@@ -103,6 +135,16 @@ section .bss
     global node_last_seen
     global redirect_ip
     global redirect_port
+    global req_traceparent_ptr
+    global concrete_enabled
+    global concrete_shm_base
+    global concrete_port
+    global concrete_wake_fd
+    global concrete_wake_addr
+    global concrete_shadow_slab
+    global concrete_timer_fd
+    global concrete_ingress_mmap
+    global req_concrete_block
 
     server_fd           resq 1
     epoll_fd            resq 1
@@ -118,6 +160,18 @@ section .bss
     node_last_seen      resq MAX_NODES
     redirect_ip         resb 64
     redirect_port       resb 16
+    req_traceparent_ptr resq 1      ; W3C traceparent captured per request (Story 2.2)
+    concrete_enabled    resb 1      ; 1 = Concrete bridge opted in (Epic 3)
+    concrete_shm_base   resq 1      ; /dev/shm/concrete.data mapping (4096 B)
+    concrete_port       resq 1      ; Concrete base port (wake-up uses PORT + 1)
+    concrete_wake_fd    resq 1      ; UDP wake-up socket (127.0.0.1:PORT+1)
+    concrete_wake_addr  resb 16     ; struct sockaddr_in for the wake-up datagram
+    concrete_shadow_slab resb CONCRETE_SHM_SIZE  ; anti-echo mirror of the slab
+    concrete_timer_fd   resq 1      ; ingress scan timerfd (-1 when not armed)
+    concrete_ingress_mmap resq 1    ; target topic mmap for streamed state diffs
+    req_concrete_block  resq 1      ; X-Concrete-Block: 0 none, 1..63 valid, -1 bad
+    global grid_peer_watch
+    grid_peer_watch     resb (GRID_MAX_NODE + 1) * 16 ; [epoch, last_change_ms] per node
 
 section .text
     global log_event

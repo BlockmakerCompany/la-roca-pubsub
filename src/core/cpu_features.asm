@@ -7,6 +7,7 @@
 %include "config.inc"
 
 extern avx2_supported
+extern sse42_supported
 
 section .text
     global detect_cpu_features
@@ -23,10 +24,15 @@ detect_cpu_features:
     push rdx
 
     mov byte [avx2_supported], 0
+    mov byte [sse42_supported], 0
 
-    ; --- 1. CPUID leaf 1: require AVX (ECX bit 28) + OSXSAVE (ECX bit 27) ---
+    ; --- 1. CPUID leaf 1: AVX (ECX 28) + OSXSAVE (ECX 27); SSE4.2 (ECX 20) ---
     mov eax, 1
     cpuid
+    test ecx, 0x00100000        ; SSE4.2 needs no XGETBV state
+    jz .no_sse42
+    mov byte [sse42_supported], 1
+.no_sse42:
     mov edx, ecx
     and edx, 0x18000000         ; (1 << 28) | (1 << 27)
     cmp edx, 0x18000000

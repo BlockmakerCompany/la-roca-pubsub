@@ -9,13 +9,16 @@
 section .bss
     global topic_registry
     global topic_count
+    global topic_map_size
+    global topic_idx_base
 
-    MAX_TOPICS      equ 1024
-    ENTRY_SIZE      equ 32      ; 16 bytes (Name) + 8 bytes (Mmap Pointer) + 8 bytes (FD)
-    REGISTRY_SIZE   equ 32768   ; 1024 * 32 bytes (Fits perfectly in L1 Cache!)
-
-    topic_registry  resb REGISTRY_SIZE
+    ; 1024 * 32 B = 32 KiB: the hot entry stays exactly inside L1D.
+    topic_registry  resb MAX_TOPICS * TOPIC_ENTRY_SIZE
     topic_count     resq 1
+    ; Cold per-topic metadata lives in parallel arrays indexed by the same
+    ; sorted slot, so the hot 32 B stride never changes.
+    topic_map_size  resq MAX_TOPICS
+    topic_idx_base  resq MAX_TOPICS
 
 section .text
     global registry_insert
@@ -35,7 +38,9 @@ registry_get_count:
 ; Input:  RDI = Pointer to 16-byte null-padded topic name
 ;         RSI = 64-bit Mmap Pointer
 ;         RDX = Topic File Descriptor (kept open for sys_sendfile)
+;         RCX = Per-topic mapping size in bytes (parallel .bss metadata)
 ; Output: RAX = 1 (Success), 0 (Registry Full or Topic Already Exists)
+;         RDX = Sorted slot index of the inserted topic (valid on success)
 ; -----------------------------------------------------------------------------
 registry_insert:
     push rbp
@@ -44,10 +49,12 @@ registry_insert:
     push r12
     push r13
     push r14
+    push r15
 
     mov r12, rdi                ; R12 = New Topic Name Ptr
     mov r13, rsi                ; R13 = Mmap Ptr
     mov r14, rdx                ; R14 = Topic FD (callee-saved; R10 is volatile)
+    mov r15, rcx                ; R15 = Mapping size for the parallel array
 
     mov r8, [topic_count]
     cmp r8, MAX_TOPICS
@@ -76,7 +83,7 @@ registry_insert:
     jb .shift_needed
 
     ; Otherwise, advance to the next entry
-    add rbx, ENTRY_SIZE
+    add rbx, TOPIC_ENTRY_SIZE
     inc r9
     jmp .find_pos
 
@@ -87,13 +94,13 @@ registry_insert:
     ; Calculate Source Tail (End of current active registry)
     mov rax, r8
     dec rax
-    imul rax, ENTRY_SIZE
-    lea rsi, [topic_registry + rax + ENTRY_SIZE - 8]
+    imul rax, TOPIC_ENTRY_SIZE
+    lea rsi, [topic_registry + rax + TOPIC_ENTRY_SIZE - 8]
 
     ; Calculate Destination Tail (Shifted by 1 slot)
     mov rax, r8
-    imul rax, ENTRY_SIZE
-    lea rdi, [topic_registry + rax + ENTRY_SIZE - 8]
+    imul rax, TOPIC_ENTRY_SIZE
+    lea rdi, [topic_registry + rax + TOPIC_ENTRY_SIZE - 8]
 
     ; Calculate how many QWORDs (8-byte chunks) to move
     mov rcx, r8
@@ -105,13 +112,33 @@ registry_insert:
     rep movsq                   ; Shift QWORDs from high to low memory
     cld                         ; Restore Direction Flag immediately
 
+    ; Shift the parallel metadata arrays in lockstep at the exact same index.
+    mov rcx, r8
+    sub rcx, r9
+    jz .do_insert
+
+    lea rsi, [topic_map_size + r8*8 - 8]
+    lea rdi, [topic_map_size + r8*8]
+    std
+    rep movsq
+    cld
+
+    ; RCX is 0 after the first rep: reload the same shift count.
+    mov rcx, r8
+    sub rcx, r9
+    lea rsi, [topic_idx_base + r8*8 - 8]
+    lea rdi, [topic_idx_base + r8*8]
+    std
+    rep movsq
+    cld
+
     ; =========================================================================
     ; 3. INSERT THE NEW TOPIC
     ; =========================================================================
 .do_insert:
     ; Calculate physical address of the newly freed slot
     mov rax, r9
-    imul rax, ENTRY_SIZE
+    imul rax, TOPIC_ENTRY_SIZE
     lea rdi, [topic_registry + rax]
 
     ; Copy the 16-byte Topic Name
@@ -125,7 +152,12 @@ registry_insert:
     ; Write the 8-byte File Descriptor after the mmap pointer
     mov [rdi + 8], r14
 
-    inc qword [topic_count]     ; Atomically increment the total count
+    ; Parallel metadata for the same sorted slot.
+    mov [topic_map_size + r9*8], r15
+    mov qword [topic_idx_base + r9*8], 0
+
+    inc qword [topic_count]     ; Single-threaded engine: plain increment
+    mov rdx, r9                 ; Parallel-array slot for the caller
     mov rax, 1                  ; Return 1 (Success)
     jmp .exit
 
@@ -133,6 +165,7 @@ registry_insert:
     xor rax, rax                ; Return 0 (Failure)
 
 .exit:
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -151,10 +184,10 @@ get_topic_ptr:
     jae .not_found
 
     mov rax, rdi
-    imul rax, ENTRY_SIZE
+    imul rax, TOPIC_ENTRY_SIZE
 
     lea rcx, [topic_registry]
-    mov rdx, [rcx + rax + 16]   ; Read pointer (offset 16 bytes after the name)
+    mov rdx, [rcx + rax + TOPIC_ENTRY_MMAP_OFF] ; Read pointer after the name
     ret
 
 .not_found:

@@ -11,13 +11,10 @@
 ;
 ; INPUT REGISTERS / STACK:
 ;   None.
-;
 ; OUTPUT REGISTERS & FLAGS:
 ;   - RAX: 1 on success, 0 on failure.
-;
 ; CLOBBERS (Caller-Saved Destroyed):
 ;   RAX, RCX, RDX, RSI, RDI, R8-R11.
-;
 ; PRESERVED (Callee-Saved Maintained):
 ;   RBX, RBP, R12-R15.
 ;
@@ -32,12 +29,17 @@
 extern server_fd
 extern epoll_fd
 extern ep_event
+extern worker_id
+extern worker_count
+extern retention_grow
 
 section .data
     tcp_sockaddr    dw AF_INET          ; sin_family
                     dw 0x901F           ; sin_port: 8080 network order
                     dd 0                ; INADDR_ANY
                     dq 0
+    msg_grow_fail   db "ERROR: ROCK_RETENTION_MODE=grow requires a single worker", 10
+    msg_grow_fail_l equ $ - msg_grow_fail
 
 section .text
     global init_server
@@ -50,6 +52,20 @@ init_server:
     mov rbp, rsp
     push r12
 
+    ; Story 4.3: mremap invalidates sibling VMAs, so grow mode is single-worker.
+    cmp qword [retention_grow], 0
+    je .no_grow_guard
+    cmp qword [worker_id], 0
+    jne .grow_guard_fail
+    cmp qword [worker_count], 1
+    ja .grow_guard_fail
+    jmp .no_grow_guard
+.grow_guard_fail:
+    DO_SYS_WRITE 2, msg_grow_fail, msg_grow_fail_l
+    xor eax, eax
+    jmp .exit
+
+.no_grow_guard:
     ; socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
     mov rax, SYS_SOCKET
     mov rdi, AF_INET
@@ -61,7 +77,8 @@ init_server:
     mov r12, rax
     mov [server_fd], rax
 
-    ; SO_REUSEADDR
+    ; SO_REUSEADDR + SO_REUSEPORT: fast restarts and kernel-level TCP accept
+    ; distribution across every worker process sharing :8080.
     sub rsp, 8
     mov dword [rsp], 1
     mov rax, SYS_SETSOCKOPT
@@ -71,6 +88,22 @@ init_server:
     mov r10, rsp
     mov r8, 4
     syscall
+    test rax, rax
+    js .reuseaddr_fail
+
+    ; SO_REUSEPORT is omitted in grow mode: a second worker must never attach.
+    cmp qword [retention_grow], 0
+    jne .skip_reuseport
+    mov rax, SYS_SETSOCKOPT
+    mov rdi, r12
+    mov rsi, SOL_SOCKET
+    mov rdx, SO_REUSEPORT
+    mov r10, rsp
+    mov r8, 4
+    syscall
+    test rax, rax
+    js .reuseport_fail
+.skip_reuseport:
     add rsp, 8
 
     ; bind + listen
@@ -107,6 +140,9 @@ init_server:
 
     mov rax, 1
     jmp .exit
+.reuseaddr_fail:
+.reuseport_fail:
+    add rsp, 8
 .fail:
     xor rax, rax
 .exit:

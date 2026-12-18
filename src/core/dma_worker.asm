@@ -8,8 +8,6 @@
 %include "config.inc"
 
 ; Refactored: Removed 'extern get_topic_ptr' in favor of direct pointer passing
-extern rt_msg_size
-extern rt_max_messages
 extern worker_uring_sq_ptr
 extern worker_uring_sq_tail
 extern worker_uring_fd
@@ -47,11 +45,11 @@ submit_dma_batch:
     ; =========================================================================
     mov rax, r14
     xor rdx, rdx
-    mov rbx, [rt_max_messages]
+    mov rbx, [r8 + HDR_MAX_MSGS]
     div rbx                     ; RDX = Sequence % Max_Messages
 
     mov rax, rdx
-    mov rbx, [rt_msg_size]
+    mov rbx, [r8 + HDR_MSG_SIZE]
     mul rbx                     ; RAX = Offset relative to data segment
 
     ; Add Header Offset (256 bytes) to both RAM and Disk targets
@@ -62,7 +60,7 @@ submit_dma_batch:
 
     ; Calculate total payload size: Batch Size * Message Size
     mov rax, r15
-    mov rbx, [rt_msg_size]
+    mov rbx, [r8 + HDR_MSG_SIZE]
     mul rbx
     mov r11, rax                ; R11 = Total bytes to flush
 

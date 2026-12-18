@@ -1,27 +1,31 @@
+{{- if .Values.envoy.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ .Release.Name }}-envoy
+  name: {{ include "la-roca-pubsub.fullname" . }}-envoy
+  labels:
+    {{- include "la-roca-pubsub.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.envoy.replicaCount }}
   selector:
     matchLabels:
-      app: {{ .Release.Name }}-envoy
+      app: {{ include "la-roca-pubsub.fullname" . }}-envoy
   template:
     metadata:
       labels:
-        app: {{ .Release.Name }}-envoy
+        app: {{ include "la-roca-pubsub.fullname" . }}-envoy
     spec:
       containers:
-          - name: envoy
-            image: "{{ .Values.envoy.image.repository }}:{{ .Values.envoy.image.tag }}"
-            ports:
-              - containerPort: 8080
-            volumeMounts:
-              - name: envoy-config-volume
-                mountPath: /etc/envoy/envoy.yaml
-                subPath: envoy.yaml
+        - name: envoy
+          image: "{{ .Values.envoy.image.repository }}:{{ .Values.envoy.image.tag }}"
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: envoy-config-volume
+              mountPath: /etc/envoy/envoy.yaml
+              subPath: envoy.yaml
       volumes:
         - name: envoy-config-volume
           configMap:
-            name: {{ .Release.Name }}-envoy-config
+            name: {{ include "la-roca-pubsub.fullname" . }}-envoy-config
+{{- end }}

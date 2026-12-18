@@ -1,0 +1,13 @@
+# Test image for multi-worker scaling: the static engine binary runs inside a
+# minimal Alpine userland so tests can spawn N workers and inspect /proc.
+ARG ENGINE_IMAGE=la-roca-pubsub:2.0.0-test
+FROM ${ENGINE_IMAGE} AS engine
+
+FROM alpine:latest
+COPY --from=engine /app/micro-pubsub /app/micro-pubsub
+COPY tests/scaling/run_workers.sh /app/run_workers.sh
+RUN chmod +x /app/micro-pubsub /app/run_workers.sh
+WORKDIR /app
+EXPOSE 8080
+EXPOSE 8081/udp
+CMD ["/app/run_workers.sh"]

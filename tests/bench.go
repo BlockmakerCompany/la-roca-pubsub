@@ -21,11 +21,12 @@ import (
 )
 
 const (
-	targetAddr  = "localhost:8080"
 	concurrency = 100 // Number of simultaneous TCP connections
 	duration    = 10  // Benchmark duration in seconds
 	batchSize   = 100 // Number of messages per request in batch/mpub modes
 )
+
+var targetAddr = "localhost:8080" // overridable with -addr=host:port
 
 // Pre-baked HTTP wire-format payloads to minimize per-request overhead
 var (
@@ -92,6 +93,8 @@ func main() {
 			verify = true
 		case strings.HasPrefix(arg, "-duration="):
 			fmt.Sscanf(arg, "-duration=%d", &dur)
+		case strings.HasPrefix(arg, "-addr="):
+			targetAddr = strings.TrimPrefix(arg, "-addr=")
 		case arg == "pub" || arg == "sub" || arg == "batch" || arg == "mpub":
 			mode = arg
 		default:
@@ -168,7 +171,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println("Usage: go run tests/bench.go [pub|sub|batch|mpub] [--verify] [-duration=SECONDS]")
+	fmt.Println("Usage: go run tests/bench.go [pub|sub|batch|mpub] [--verify] [-duration=SECONDS] [-addr=HOST:PORT]")
 	fmt.Println("  --verify          After the hammer, probe /live and /stats; fail if not 200")
 	fmt.Println("  -duration=SECONDS Benchmark duration (default 10)")
 }

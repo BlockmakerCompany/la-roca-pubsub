@@ -1,6 +1,6 @@
 # =============================================================================
 # Docker Compose: La Roca Distributed Grid (3-Node Scaled Cluster)
-# Project: La Roca Micro-PubSub v1.5.0
+# Project: La Roca Micro-PubSub v2.0.0
 # Responsibility: Multi-node cluster orchestration for scaled grid testing.
 # =============================================================================
 name: la-roca-grid

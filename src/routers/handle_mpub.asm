@@ -9,7 +9,11 @@
 extern registry_find
 extern create_new_topic
 extern publish_message
+extern capture_traceparent
+extern capture_concrete_block
+extern concrete_egress
 extern avx2_supported          ; CPU feature flag set by detect_cpu_features
+extern hot_resize
 
 section .data
     res_mpub_ok      db "HTTP/1.1 200 OK", 13, 10
@@ -23,6 +27,10 @@ section .data
     res_mpub_500     db "HTTP/1.1 500 Internal Server Error", 13, 10
                      db "Content-Length: 0", 13, 10, 13, 10
     res_mpub_500_len equ $ - res_mpub_500
+
+    res_mpub_507     db "HTTP/1.1 507 Insufficient Storage", 13, 10
+                     db "Content-Length: 0", 13, 10, 13, 10
+    res_mpub_507_len equ $ - res_mpub_507
 
     ; Broadcast source for the AVX2 newline scanner
     newline_char     db 10
@@ -122,6 +130,24 @@ handle_mpub:
     sub rdx, r13
     mov rcx, r14
     sub rcx, rdx                ; RCX = Total Body Length
+
+    ; Story 2.2/3.2: bounded traceparent and X-Concrete-Block capture over the
+    ; header block, outside the AVX2 newline loop.
+    push rcx
+    push rbx
+    sub rsp, 8                  ; Keep RSP 16-byte aligned before the call
+    mov rdi, r13                ; Request start
+    mov rsi, rbx                ; Body pointer = header block end
+    call capture_traceparent
+    mov rdi, r13
+    mov rsi, rbx
+    call capture_concrete_block
+    mov r9, rax
+    add rsp, 8
+    pop rbx
+    pop rcx
+    cmp r9, -1
+    je .send_400
 
     ; =========================================================================
     ; 3.5 EXTRACT ROUTING KEY (Scan Headers for X-Roca-Key:)
@@ -263,6 +289,14 @@ handle_mpub:
     push rbx                    ; Save current payload pointer position
     push rcx                    ; Save remaining body length
     push r8                     ; Save line length (including newline)
+    push r9                     ; Save payload length (publish clobbers R9)
+
+    ; Grow-mode hot resizing before the slot pointer is computed.
+    mov rdi, r15
+    call hot_resize
+    mov r15, rax
+    cmp rdx, 0
+    jl .do_publish_507
 
     ; Setup 5-Parameter ABI for publish_message
     mov rdi, r15                ; Mmap Base Pointer
@@ -273,6 +307,7 @@ handle_mpub:
 
     call publish_message
 
+    pop r9
     pop r8
     pop rcx
     pop rbx
@@ -281,6 +316,13 @@ handle_mpub:
 
     cmp rax, 0
     jl .send_500                ; Critical error (Buffer Full / Bad Geometry)
+
+    ; Story 3.2: materialize this message into its Concrete block.
+    sub rsp, 8                  ; Keep RSP 16-byte aligned before the call
+    mov rdi, rbx
+    mov rsi, r9
+    call concrete_egress
+    add rsp, 8
 
 .skip_empty:
     lea rbx, [rbx + r8 + 1]     ; Move RBX past the message and the '\n'
@@ -301,13 +343,38 @@ handle_mpub:
 
 .do_publish_last:
     ; No need to push/pop here as the loop is ending, but we must set ABI
+    push r9                     ; Save payload length across resize/publish
+    mov rdi, r15
+    call hot_resize
+    mov r15, rax
+    pop r9
+    cmp rdx, 0
+    jl .send_507
     mov rdi, r15
     mov rsi, [rbp - 24]
     mov rdx, [rbp - 32]
     mov rcx, rbx
     mov r8, r9
-    call publish_message
+    push r9                     ; publish_message clobbers R9: keep payload len
+    call publish_message        ; for concrete_egress (RSP stays 16-aligned)
+    pop r9
+    test rax, rax
+    js .send_200
+    sub rsp, 8                  ; Keep RSP 16-byte aligned before the call
+    mov rdi, rbx
+    mov rsi, r9
+    call concrete_egress
+    add rsp, 8
     jmp .send_200
+
+.do_publish_507:
+    ; Unwind the 5-register shield, then answer 507.
+    pop r9
+    pop r8
+    pop rcx
+    pop rbx
+    pop r15
+    jmp .send_507
 
     ; =========================================================================
     ; 5. RESPOND & EXIT
@@ -322,6 +389,10 @@ handle_mpub:
 
 .send_500:
     DO_SYS_WRITE r12, res_mpub_500, res_mpub_500_len
+    jmp .exit
+
+.send_507:
+    DO_SYS_WRITE r12, res_mpub_507, res_mpub_507_len
 
 .exit:
     pop rbx

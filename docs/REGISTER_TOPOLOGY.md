@@ -60,3 +60,27 @@ the argument registers they are handed. They never touch `R12`-`R15`, `RBX`, or
 Caller contract: treat `RAX`, `RCX`, `R11` and any argument register you pass as
 destroyed after the macro. Do not pass register arguments aliased out of ABI
 order.
+
+## v1.5.0 Grid-Plane Conventions
+
+The Distributed Grid modules (`gossip_*`, `raft_fsm`, `dns_resolve`,
+`peer_reconcile`, `node_addrs`, `signal_shutdown`) share the same discipline:
+
+- `R12`–`R15` are used as **callee-saved scratch** inside each grid subroutine
+  (loop indices, cursors, saved pointers) and must be pushed/popped in matching
+  pairs. `R12` still owns the topic `mmap` base while a topic is in scope;
+  grid routines that don't touch topics are free to reuse it across their own
+  frame.
+- `cluster_idx_ptr` and `node_addrs` live in `.bss` and are addressed
+  absolutely — no pinned register is reserved for them across calls. The
+  earlier draft convention of permanently pinning `R14` to `cluster.idx` was
+  replaced by explicit pointer loads, keeping every grid routine free to
+  define its own frame.
+- The stack-alignment rule is load-bearing here: `dns_exchange`,
+  `peer_reconcile` and `handle_redirect` all `call` subroutines, and every one
+  of them compensates with `sub rsp, 8` / `add rsp, 24` so `RSP % 16 == 0` at
+  the call boundary. A mismatched epilogue in `dns_exchange` once produced a
+  `ret` to address 0 — audit `sub`/`add` symmetry whenever you touch these
+  frames.
+- Module-level ABI contracts live in the `*.md` sidecars next to each `.asm`
+  (see `src/core/INDEX.md`); they list exact inputs, outputs and clobber sets.

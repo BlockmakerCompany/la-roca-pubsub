@@ -8,7 +8,8 @@
 ; PURPOSE:
 ;   Creates/maps the 4KB topics/cluster.idx file and seeds this node's
 ;   16-byte heartbeat slot. The map is the absolute control-plane truth read
-;   by the FSM and by GET /meta.
+;   by the FSM and by GET /meta. Sibling workers get a read-only mapping
+;   through cluster_sibling.asm instead.
 ;
 ; INPUT REGISTERS / STACK:
 ;   None (uses the hydrated grid globals).
@@ -18,13 +19,10 @@
 ;
 ; CLOBBERS (Caller-Saved Destroyed):
 ;   RAX, RCX, RDX, RSI, RDI, R8-R11.
-;
 ; PRESERVED (Callee-Saved Maintained):
 ;   RBX, RBP, R12-R15.
-;
 ; STACK REQUIREMENTS:
 ;   - Alignment: 16-byte aligned before calls.
-;
 ; DEPENDENCIES / EXTERNS:
 ;   monotonic_now_ms; cluster_idx_ptr, node_id, self_partitions.
 ; ==============================================================================
@@ -39,6 +37,8 @@ extern node_last_seen
 extern leader_id
 extern leader_last_seen_ms
 extern last_heartbeat_tx_ms
+extern worker_id
+extern init_cluster_sibling
 
 section .data
     cluster_map_path db "topics/cluster.idx", 0
@@ -62,6 +62,10 @@ init_cluster_state:
     push r15
 
     mov r13, qword [node_id]
+
+    ; Sibling workers never mutate the control plane: read-only mapping only.
+    cmp qword [worker_id], 0
+    jne .sibling
 
     ; 1. OPEN/CREATE topics/cluster.idx
     mov rax, SYS_OPEN
@@ -124,6 +128,11 @@ init_cluster_state:
     mov qword [last_heartbeat_tx_ms], 0
 
     mov rax, 1
+    jmp .exit
+
+.sibling:
+    ; Read-only sibling worker: bounded wait for Worker 0, then RO mapping.
+    call init_cluster_sibling
     jmp .exit
 
 .fail_close:

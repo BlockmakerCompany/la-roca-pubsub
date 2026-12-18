@@ -25,6 +25,16 @@ def main():
     port1 = g.wait_tcp("lr-rdyn1")
     g.wait_tcp("lr-rdyn2")
 
+    # The redirect owner lookup depends on gossip having captured node 2's IP
+    # and partition mask. Waiting for /meta removes the startup race.
+    g.wait_meta(
+        "lr-rdyn1",
+        lambda doc: any(n.get("ip") == IP2 and n.get("part", 0)
+                        for n in doc["nodes"]),
+        timeout=10,
+        label="node 2 address + partitions visible on node 1",
+    )
+
     raw = (
         b"POST /pub/orders HTTP/1.1\r\nHost: t\r\n"
         b"X-Roca-Key: ForeignAccount123\r\n"

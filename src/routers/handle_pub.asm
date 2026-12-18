@@ -9,6 +9,10 @@
 extern registry_find
 extern create_new_topic
 extern publish_message
+extern capture_traceparent
+extern capture_concrete_block
+extern concrete_egress
+extern hot_resize
 
 section .data
     res_pub_ok      db "HTTP/1.1 200 OK", 13, 10
@@ -22,6 +26,10 @@ section .data
     res_pub_500     db "HTTP/1.1 500 Internal Server Error", 13, 10
                     db "Content-Length: 0", 13, 10, 13, 10
     res_pub_500_len equ $ - res_pub_500
+
+    res_pub_507     db "HTTP/1.1 507 Insufficient Storage", 13, 10
+                    db "Content-Length: 0", 13, 10, 13, 10
+    res_pub_507_len equ $ - res_pub_507
 
 section .text
     global handle_pub
@@ -107,6 +115,22 @@ handle_pub:
     sub rdi, r13
     sub r8, rdi                 ; R8 = Payload Size (For Publisher)
 
+    ; Story 2.2/3.2: bounded traceparent and X-Concrete-Block capture over the
+    ; header block. Malformed traceparent is ignored; an invalid block is 400.
+    push r8
+    push rcx
+    mov rdi, r13                ; Request start
+    mov rsi, rcx                ; Body pointer = header block end
+    call capture_traceparent
+    mov rdi, r13
+    mov rsi, [rsp]              ; Body pointer
+    call capture_concrete_block
+    mov r9, rax
+    pop rcx
+    pop r8
+    cmp r9, -1
+    je .send_400
+
     ; =========================================================================
     ; 4. EXTRACT ROUTING KEY (Scan for X-Roca-Key:)
     ; =========================================================================
@@ -161,6 +185,22 @@ handle_pub:
     ; 5. INJECT INTO ENGINE (New 5-Parameter ABI)
     ; =========================================================================
 .do_publish:
+    ; Grow-mode hot resizing must run before the slot pointer is computed.
+    push rsi                    ; key pointer across hot_resize
+    push rdx                    ; key size across hot_resize
+    push rcx                    ; payload pointer across hot_resize
+    push r8                     ; payload size across hot_resize
+    mov rdi, r15
+    call hot_resize
+    mov r15, rax                ; adopt the (possibly moved) base
+    mov r14, rdx                ; resize status
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    cmp r14, 0
+    jl .send_507
+
     ; At this point, registers are perfectly aligned for publish_message:
     ; RDI = Mmap Base Pointer
     ; RSI = Key Pointer (or 0)
@@ -168,10 +208,20 @@ handle_pub:
     ; RCX = Payload Pointer
     ; R8  = Payload Size
     mov rdi, r15
+    push rcx                    ; payload pointer across the publisher call
+    push r8                     ; payload size across the publisher call
     call publish_message
+    pop r8
+    pop rcx
 
     cmp rax, 0
     jl .send_500                ; Negative RAX means Buffer Full or Geometry Error
+
+    ; Story 3.2: materialize the published payload into its Concrete block
+    ; (fast no-op unless the bridge is enabled and X-Concrete-Block was valid).
+    mov rdi, rcx
+    mov rsi, r8
+    call concrete_egress
 
     ; =========================================================================
     ; 6. HTTP RESPONSE DISPATCH
@@ -197,6 +247,14 @@ handle_pub:
     mov rdi, r12
     lea rsi, [rel res_pub_500]
     mov rdx, res_pub_500_len
+    syscall
+    jmp .exit
+
+.send_507:
+    mov rax, SYS_WRITE
+    mov rdi, r12
+    lea rsi, [rel res_pub_507]
+    mov rdx, res_pub_507_len
     syscall
 
 .exit:

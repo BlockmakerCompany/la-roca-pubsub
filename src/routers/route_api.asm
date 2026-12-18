@@ -33,6 +33,7 @@
 
 extern handle_live
 extern handle_stats
+extern handle_state
 extern handle_pub
 extern handle_sub
 extern handle_batch
@@ -97,6 +98,8 @@ route_api:
     je .call_live
     cmp rax, ROUTE_STATS
     je .call_stats
+    cmp rax, ROUTE_STATE
+    je .call_state
     cmp rax, ROUTE_SUB
     je .check_sub
     cmp rax, ROUTE_BATCH
@@ -164,6 +167,11 @@ route_api:
     mov rdi, r12
     mov rsi, r13
     call handle_stats
+    jmp .handled
+.call_state:
+    mov rdi, r12
+    mov rsi, r13
+    call handle_state
     jmp .handled
 .call_sub:
     mov rdi, r12

@@ -45,14 +45,15 @@ extern cluster_idx_ptr
 extern http_buffer
 extern epoll_events
 extern ep_event
+extern topic_map_size
+extern topic_idx_base
+extern offset_idx_flush
+extern concrete_shutdown
+extern concrete_timer_fd
+extern concrete_grid_mark_draining
 
 %define EPOLL_EVENT_SIZE 12        ; packed struct epoll_event on x86_64
 %define MAX_EVENTS       1024
-%define TOPIC_HEADER_SIZE 32       ; [Tail][MsgSize][MaxMsgs][KeySize]
-%define TOPIC_MMAP_OFF   16        ; entry offset of the mmap base pointer
-%define TOPIC_MSGS_OFF   16        ; mmap offset of true MaxMsgs
-%define TOPIC_MSGSZ_OFF  8         ; mmap offset of true MsgSize
-%define TOPIC_ENTRY_SIZE 32        ; 16 name + 8 mmap ptr + 8 fd
 
 section .data
     sigset           dq SIG_SHUTDOWN_MASK
@@ -120,6 +121,8 @@ handle_signal_shutdown:
 
     ; Cut readiness immediately so the K8s probe stops routing traffic.
     mov byte [engine_ready_flag], 0
+    ; Epic 5: broadcast DRAINING over Concrete before the 2 s TCP drain.
+    call concrete_grid_mark_draining
 
     ; Refuse new connections: close the TCP listener.
     DO_SYS_CLOSE [server_fd]
@@ -153,6 +156,8 @@ handle_signal_shutdown:
     je .drain_next
     cmp r14, qword [gossip_fd]
     je .drain_next
+    cmp r14, qword [concrete_timer_fd]
+    je .drain_next
 
     DO_SYS_READ r14, http_buffer, 4096
     cmp rax, 0
@@ -171,25 +176,37 @@ handle_signal_shutdown:
     inc r13
     jmp .drain_events
 
-; --- Persistence flush: msync(MS_SYNC) every topic mmap region ---
+; --- Persistence flush: msync(MS_SYNC) + munmap every topic mmap region ---
 .flush_topics:
     xor r12, r12
+    lea r14, [topic_map_size]
 .topic_loop:
     cmp r12, qword [topic_count]
     jae .flush_cluster
     mov rax, r12
     imul rax, rax, TOPIC_ENTRY_SIZE
     lea rbx, [topic_registry + rax]
-    mov rdi, qword [rbx + TOPIC_MMAP_OFF]
+    mov rdi, qword [rbx + TOPIC_ENTRY_MMAP_OFF]
     test rdi, rdi
-    jz .topic_skip
-    ; Length comes from the disk-authority header tattooed on the mmap itself.
-    mov rsi, qword [rdi + TOPIC_MSGS_OFF]
-    imul rsi, qword [rdi + TOPIC_MSGSZ_OFF]
-    add rsi, TOPIC_HEADER_SIZE
+    jz .idx_flush
+    ; Full mapping length: 256 B Header v2 + every slot.
+    mov rsi, qword [r14 + r12*8]
+    test rsi, rsi
+    jz .idx_flush
     mov rax, SYS_MSYNC
     mov rdx, MS_SYNC
     syscall
+    ; Explicit teardown of the same full length.
+    mov rax, SYS_MUNMAP
+    mov rdi, qword [rbx + TOPIC_ENTRY_MMAP_OFF]
+    mov rsi, qword [r14 + r12*8]
+    syscall
+.idx_flush:
+    ; Companion offset index: msync + munmap when mapped.
+    mov rdi, [topic_idx_base + r12*8]
+    test rdi, rdi
+    jz .topic_skip
+    call offset_idx_flush
 .topic_skip:
     inc r12
     jmp .topic_loop
@@ -197,8 +214,12 @@ handle_signal_shutdown:
 .flush_cluster:
     mov rdi, [cluster_idx_ptr]
     test rdi, rdi
-    jz .terminate
+    jz .flush_concrete
     SYSCALL SYS_MSYNC, rdi, CLUSTER_MAP_SIZE, MS_SYNC
+
+    ; Optional Concrete slab: msync(4096) + munmap(4096) when enabled.
+.flush_concrete:
+    call concrete_shutdown
 
 .terminate:
     SYSCALL SYS_EXIT_GROUP, 0

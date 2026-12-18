@@ -1,26 +1,42 @@
-; -----------------------------------------------------------------------------
-; Module: src/core/subscriber.asm
-; Project: La Roca Micro-PubSub
-; Responsibility: Wait-Free Message Consumption with Dynamic Key Extraction.
-; -----------------------------------------------------------------------------
+; ==============================================================================
+; FILE: subscriber.asm
+; MODULE: Ring Subscriber
+; MODULE TYPE: Pure
+; SUBSYSTEM: core
+; ARCH / DIALECT: x86_64 NASM
+; CALLING CONVENTION: System V AMD64 ABI
+; ==============================================================================
+; PURPOSE:
+;   Wait-free consumption/location of a ring slot using the active topic's
+;   Header v2 geometry (msg_size, max_messages, key_size) instead of globals.
+;
+; INPUTS:
+;   - consume_message: RDI base, RSI seq, RDX payload dst, RCX dst cap,
+;     R8 key dst (may be NULL).
+;   - locate_message: RDI base, RSI seq.
+;
+; OUTPUTS & FLAGS:
+;   - consume_message: RAX = bytes copied (0 = not ready).
+;   - locate_message: RAX = payload file offset (0 = not ready), RDX = length.
+;
+; CLOBBERS (Caller-Saved & Syscall-Destroyed):
+;   RAX, RCX, RDX, RSI, RDI, R8-R11.
+;
+; PRESERVED (Callee-Saved Maintained):
+;   RBX, RBP, R12-R15.
+;
+; STACK & DEPENDENCIES:
+;   - Alignment: no external call; RSP stays 16-byte aligned.
+;   - Externs: None.
+; ==============================================================================
 %include "config.inc"
-
-extern rt_msg_size
-extern rt_max_messages
-extern rt_key_size              ; NEW: Global configuration for key size
 
 section .text
     global consume_message
     global locate_message
 
 ; -----------------------------------------------------------------------------
-; consume_message: Reads a message and its routing key from the Ring Buffer.
-; Input: RDI = Mmap Base Pointer (DIRECT RAM Source)
-;        RSI = Expected Sequence
-;        RDX = Dest Payload Buffer Ptr
-;        RCX = Dest Payload Buffer Size
-;        R8  = Dest Key Buffer Ptr (NEW: Can be NULL if key is not needed)
-; Output: RAX = Bytes copied, or 0 if message is not ready/not found.
+; consume_message: Copies key + payload for an expected sequence.
 ; -----------------------------------------------------------------------------
 consume_message:
     push rbp
@@ -29,103 +45,80 @@ consume_message:
     push r13
     push r14
     push r15
-    push rbx            ; Push RBX to preserve it across calls
+    push rbx
 
-    ; 1. Save Arguments (ABI Compliance Fix)
-    mov r12, rdi        ; R12 = Base Pointer (mmap) - Changed from R8 to free up 5th argument!
-    mov r13, rsi        ; R13 = Expected Sequence
-    mov r14, rdx        ; R14 = Dest Payload Buffer Ptr
-    mov r15, rcx        ; R15 = Dest Payload Capacity
-    mov rbx, r8         ; RBX = Dest Key Buffer Ptr (From 5th parameter)
+    mov r12, rdi        ; base
+    mov r13, rsi        ; expected sequence
+    mov r14, rdx        ; payload destination
+    mov r15, rcx        ; payload capacity
+    mov rbx, r8         ; key destination (or NULL)
 
-    ; 2. Check Tail (Global Sequence Counter)
-    mov rax, qword [r12] ; Read Tail from Header (Offset 0)
-
-    TRACE "Consumer: Checking Tail sequence vs Expected..."
-
+    ; 1. Tail check (claim sequence).
+    mov rax, qword [r12 + HDR_CLAIM_SEQ]
     cmp r13, rax
-    jge .not_ready      ; If requested sequence >= current tail, it doesn't exist yet
+    jge .not_ready
 
-    ; 3. O(1) Offset Calculation
-    ; Offset = 256 + ((Seq % Max) * MsgSize)
+    ; 2. O(1) slot offset from the topic's own geometry.
+    mov rcx, [r12 + HDR_MAX_MSGS]
+    test rcx, rcx
+    jz .not_ready
     mov rax, r13
-    xor rdx, rdx
-    mov rcx, [rt_max_messages]
-    div rcx             ; RDX = Seq % Max
-
+    test dword [r12 + HDR_FLAGS], FLAG_RETENTION_GROW
+    jnz .consume_linear
+    xor edx, edx
+    div rcx
     mov rax, rdx
-    mov rcx, [rt_msg_size]
-    mul rcx             ; RAX = (Seq % Max) * MsgSize
-    add rax, 256        ; RAX = Final Relative Offset
+.consume_linear:
+    mul qword [r12 + HDR_MSG_SIZE]
+    add rax, TOPIC_HEADER_SIZE
+    lea r9, [r12 + rax]
 
-    lea r9, [r12 + rax] ; R9 = Absolute physical address of the slot
-
-    ; 4. Status Validation
-    mov al, byte [r9]
-    TRACE "Consumer: Checking Slot Status Byte..."
-    cmp al, 2           ; 2 = READY (Finished writing by the Publisher)
+    ; 3. Status + sequence validation (torn-read guard).
+    cmp byte [r9], 2
     jne .not_ready
-
-    lfence              ; Memory Barrier: Ensure status is read before payload
-
-    ; 5. Sequence Validation (Wrap-around guard)
+    lfence
     mov rcx, qword [r9 + 1]
     cmp rcx, r13
     jne .not_ready
 
-    ; =========================================================================
-    ; 6. EXTRACT ROUTING KEY (If buffer is provided)
-    ; =========================================================================
+    ; 4. Key extraction at +73.
     test rbx, rbx
-    jz .extract_payload ; Skip key extraction if R8 was NULL
-
-    TRACE "Consumer: Extracting routing key..."
-    lea rsi, [r9 + 9]   ; Source: Slot + Status(1) + Seq(8)
-    mov rdi, rbx        ; Dest: User Key Buffer
-    mov rcx, [rt_key_size]
+    jz .extract_payload
+    lea rsi, [r9 + SLOT_PREAMBLE_SIZE]
+    mov rdi, rbx
+    mov rcx, [r12 + HDR_KEY_SIZE]
     test rcx, rcx
-    jz .extract_payload ; Skip if KeySize is 0
+    jz .extract_payload
     cld
     rep movsb
 
-    ; =========================================================================
-    ; 7. EXTRACT PAYLOAD (Zero-Copy to user socket buffer)
-    ; =========================================================================
+    ; 5. Payload extraction at +73+key_size, exact PayloadLen.
 .extract_payload:
-    TRACE "Consumer: Success! Copying payload to user buffer..."
+    mov rax, [r12 + HDR_KEY_SIZE]
+    lea rsi, [r9 + SLOT_PREAMBLE_SIZE + rax]
 
-    ; --- GEOMETRY UPDATE: Skip Status(1) + Seq(8) + Key(rt_key_size) ---
-    mov rax, [rt_key_size]
-    lea rsi, [r9 + 9 + rax] ; Source Pointer
-    mov rdi, r14            ; Dest buffer
+    mov edx, dword [r9 + SLOT_PAYLOAD_LEN_OFF]
+    mov rax, [r12 + HDR_MSG_SIZE]
+    sub rax, SLOT_PREAMBLE_SIZE
+    sub rax, [r12 + HDR_KEY_SIZE]
+    js .not_ready
+    cmp rdx, rax
+    ja .not_ready               ; Never serve a length past the slot
 
-    ; Calculate maximum copy size: MsgSize - 9 - KeySize
-    mov rcx, r15            ; RCX = Dest Capacity
-    mov rax, [rt_msg_size]
-    mov rdx, 9
-    add rdx, [rt_key_size]  ; RDX = 9 + key_size
-    cmp rax, rdx
-    jbe .not_ready          ; msg_size <= 9 + key_size -> no payload
-    sub rax, rdx            ; RAX = payload length (> 0)
-
-    cmp rcx, rax
-    cmovg rcx, rax          ; Truncate if user buffer is smaller than payload
-
-    ; Save count in R11 before rep movsb destroys RCX
+    mov rdi, r14
+    mov rcx, r15
+    cmp rcx, rdx
+    cmova rcx, rdx              ; min(dest capacity, PayloadLen)
     mov r11, rcx
-
-    cld                     ; Ensure forward copy
-    rep movsb               ; Fast hardware-accelerated memory copy (RCX becomes 0)
-
-    mov rax, r11            ; RAX = Correct number of bytes copied
+    cld
+    rep movsb
+    mov rax, r11
     jmp .exit
 
 .not_ready:
-    TRACE "Consumer: Message not ready or sequence empty."
-    xor rax, rax            ; Return 0 bytes (Handler will send 404/Empty)
-
+    xor eax, eax
 .exit:
-    pop rbx             ; Restore preserved RBX
+    pop rbx
     pop r15
     pop r14
     pop r13
@@ -134,12 +127,8 @@ consume_message:
     ret
 
 ; -----------------------------------------------------------------------------
-; locate_message: Validates a message slot WITHOUT copying it. Used by the
-; zero-copy sys_sendfile delivery path.
-; Input:  RDI = Mmap Base Pointer
-;         RSI = Expected Sequence
-; Output: RAX = Absolute file offset of the payload (0 if not ready)
-;         RDX = Payload length in bytes (msg_size - 9 - key_size)
+; locate_message: Validates a slot without copying (zero-copy sendfile path).
+; Output: RAX = payload file offset, RDX = payload length (both 0 if not ready).
 ; -----------------------------------------------------------------------------
 locate_message:
     push rbp
@@ -148,63 +137,56 @@ locate_message:
     push r13
     push rbx
 
-    mov r12, rdi        ; R12 = Mmap Base
-    mov r13, rsi        ; R13 = Expected Sequence
+    mov r12, rdi        ; base
+    mov r13, rsi        ; expected sequence
 
-    ; 1. Tail check (Global Sequence Counter)
-    mov rax, qword [r12]
+    ; 1. Tail check.
+    mov rax, qword [r12 + HDR_CLAIM_SEQ]
     cmp r13, rax
     jge .not_ready
 
-    ; 2. O(1) Offset Calculation
-    ; Offset = 256 + ((Seq % Max) * MsgSize)
+    ; 2. O(1) slot offset from the topic's own geometry.
+    mov rcx, [r12 + HDR_MAX_MSGS]
+    test rcx, rcx
+    jz .not_ready
     mov rax, r13
-    xor rdx, rdx
-    mov rcx, [rt_max_messages]
-    div rcx             ; RDX = Seq % Max
-
+    test dword [r12 + HDR_FLAGS], FLAG_RETENTION_GROW
+    jnz .locate_linear
+    xor edx, edx
+    div rcx
     mov rax, rdx
-    mov rcx, [rt_msg_size]
-    mul rcx             ; RAX = (Seq % Max) * MsgSize
-    add rax, 256        ; RAX = slot offset in file
+.locate_linear:
+    mul qword [r12 + HDR_MSG_SIZE]
+    add rax, TOPIC_HEADER_SIZE
+    lea rbx, [r12 + rax]
 
-    lea rbx, [r12 + rax]    ; RBX = absolute slot address
-
-    ; 3. Status Validation
-    mov cl, byte [rbx]
-    cmp cl, 2           ; 2 = READY
+    ; 3. Status + sequence validation.
+    cmp byte [rbx], 2
     jne .not_ready
     lfence
-
-    ; 4. Sequence Validation (Wrap-around guard)
     mov rcx, qword [rbx + 1]
     cmp rcx, r13
     jne .not_ready
-
-    ; Double-check: the publisher could have recycled the slot between the two
-    ; reads above. Re-validate status to close the TOCTOU window.
     cmp byte [rbx], 2
     jne .not_ready
 
-    ; 5. Payload offset (skip Status + Seq + Key) and length
-    add rax, 9
-    add rax, [rt_key_size]      ; RAX = payload offset in file
+    ; 4. Payload offset and exact length.
+    mov r8, [r12 + HDR_MSG_SIZE]
+    sub r8, SLOT_PREAMBLE_SIZE
+    sub r8, [r12 + HDR_KEY_SIZE]
+    js .not_ready
 
-    ; Geometry guard: payload length must be strictly positive. Use unsigned
-    ; arithmetic so a zero-length payload or a 64-bit underflow (msg_size <
-    ; 9 + key_size) is rejected instead of silently served.
-    mov rdx, [rt_msg_size]
-    mov rcx, 9
-    add rcx, [rt_key_size]      ; RCX = 9 + key_size
-    cmp rdx, rcx
-    jbe .not_ready              ; msg_size <= 9 + key_size -> no payload
-    sub rdx, rcx                ; RDX = payload length (> 0)
+    mov edx, dword [rbx + SLOT_PAYLOAD_LEN_OFF]
+    cmp rdx, r8
+    ja .not_ready               ; Never serve a length past the slot
+
+    add rax, SLOT_PREAMBLE_SIZE
+    add rax, [r12 + HDR_KEY_SIZE]
     jmp .exit
 
 .not_ready:
-    xor rax, rax
-    xor rdx, rdx
-
+    xor eax, eax
+    xor edx, edx
 .exit:
     pop rbx
     pop r13

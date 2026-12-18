@@ -1,7 +1,10 @@
+{{- if .Values.envoy.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-proxy
+  name: {{ include "la-roca-pubsub.fullname" . }}-proxy
+  labels:
+    {{- include "la-roca-pubsub.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.envoy.service.type }}
   ports:
@@ -10,4 +13,5 @@ spec:
       protocol: TCP
       name: http
   selector:
-    app: {{ .Release.Name }}-envoy
+    app: {{ include "la-roca-pubsub.fullname" . }}-envoy
+{{- end }}

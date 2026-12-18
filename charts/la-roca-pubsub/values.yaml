@@ -1,0 +1,109 @@
+# -- Engine Configuration --
+engine:
+  replicaCount: 3
+  image:
+    repository: blockmaker/la-roca-pubsub
+    tag: latest
+    pullPolicy: Always
+
+  # StatefulSet pod management: OrderedReady (default) or Parallel.
+  # Grid deployments usually want Parallel so all peers appear together.
+  podManagementPolicy: OrderedReady
+
+  # Dynamic Geometry configured via env vars
+  config:
+    msgSize: "256"
+    maxMsgs: "262143"
+
+  # Distributed Grid (v1.5.0 control plane) configuration.
+  #
+  # NOTE: the engine parses ROCK_PEERS and ROCK_REDIRECT_IP as raw IPv4
+  # dotted-quad strings only (no DNS resolution). Kubernetes Pod IPs are
+  # dynamic, so set `peers` explicitly (static CNI / hostNetwork) or keep
+  # `enabled: false` for a single-node deployment. See NOTES.txt.
+  cluster:
+    enabled: false
+    # Unique numeric node id (0..255). In a StatefulSet the ordinal cannot be
+    # derived without a shell (the runtime image is scratch), so set this per
+    # release with a static topology.
+    nodeId: 1
+    # Derive the identity from the pod instead of a static id:
+    # ROCK_POD_NAME=<release>-engine-N -> node_id=N (wins only when nodeId is
+    # not injected). Recommended for Grid mode, which needs ids 0..15.
+    podOrdinalIdentity: false
+    # Advertise status.podIP (instead of redirectIp) in 307 redirects and
+    # the Grid slot.
+    advertisePodIp: false
+    # UDP gossip / heartbeat port.
+    gossipPort: 8081
+    # Number of partitions (1..32).
+    partitions: 3
+    # Explicit comma-separated IPv4 peers, e.g. ["10.0.0.2","10.0.0.3"].
+    peers: []
+    # 307 redirect target used for foreign-partition requests.
+    redirectIp: "127.0.0.1"
+    redirectPort: "8080"
+
+  # Optional HTTP probes (both endpoints exist since v1.5.0).
+  probes:
+    enabled: false
+    readinessPath: /ready
+    livenessPath: /live
+    periodSeconds: 5
+
+  resources:
+    limits:
+      cpu: "1000m"
+      memory: "256Mi"
+    requests:
+      cpu: "500m"
+      memory: "128Mi"
+
+  persistence:
+    enabled: true
+    accessMode: ReadWriteOnce
+    size: 10Gi
+
+# -- Concrete SHM bridge + Grid coordination (Epic 3 / Epic 5) --
+#
+# When enabled, a Concrete sidecar runs in the same pod, both containers share
+# a memory-backed emptyDir at /dev/shm, and the engine boots with
+# ROCK_CONCRETE_ENABLED=1. Replace the image with your Concrete distribution.
+concrete:
+  enabled: false
+  image:
+    repository: blockmaker/concrete
+    tag: v2.0.0
+    pullPolicy: IfNotPresent
+  # Base UDP port; La Roca wakes the sidecar on port + 1 (same pod netns).
+  port: 9090
+  # Empty -> <headless-service>.<namespace>.svc.cluster.local
+  meshHost: ""
+  # Memory-backed emptyDir mounted at /dev/shm in BOTH containers.
+  shmSizeLimit: 64Mi
+  # Optional topic that receives external slab mutations (ingress scanner).
+  ingressTopic: ""
+  # Concrete Grid control plane: reserves slab blocks 48..63 and requires
+  # node ids 0..15 (see engine.cluster.podOrdinalIdentity).
+  grid:
+    enabled: false
+    gridMs: 50
+    staleMs: 5000
+  resources:
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
+    requests:
+      cpu: "100m"
+      memory: "64Mi"
+
+# -- Envoy Front-Proxy Configuration --
+envoy:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: envoyproxy/envoy
+    tag: v1.27.0
+  service:
+    type: LoadBalancer # Change to ClusterIP if behind an Ingress
+    port: 8080

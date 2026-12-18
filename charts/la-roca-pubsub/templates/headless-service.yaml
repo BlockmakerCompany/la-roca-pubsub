@@ -1,14 +1,18 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-headless
+  name: {{ include "la-roca-pubsub.fullname" . }}-headless
   labels:
-    app: {{ .Release.Name }}-engine
+    {{- include "la-roca-pubsub.labels" . | nindent 4 }}
 spec:
   clusterIP: None
   ports:
-    - port: 8080
-      targetPort: 8080
-      name: http
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: gossip
+      port: {{ .Values.engine.cluster.gossipPort }}
+      targetPort: gossip
+      protocol: UDP
   selector:
-    app: {{ .Release.Name }}-engine
+    app: {{ include "la-roca-pubsub.fullname" . }}-engine

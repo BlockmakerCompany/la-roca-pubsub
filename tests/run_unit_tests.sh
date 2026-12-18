@@ -17,10 +17,13 @@ if [[ ! -e "$TARGET" ]]; then
     exit 1
 fi
 
-mapfile -t TEST_FILES < <(find "$TARGET" -type f -name '*_test.c' | sort)
+# Accept both the module-sibling convention ([module]_test.c) and the
+# directory convention used by tests/unit (test_<area>.c).
+mapfile -t TEST_FILES < <(find "$TARGET" -type f \
+    \( -name '*_test.c' -o -name 'test_*.c' \) | sort)
 
 if [[ ${#TEST_FILES[@]} -eq 0 ]]; then
-    echo "[INFO] No *_test.c files found under '$TARGET'."
+    echo "[INFO] No C unit test files found under '$TARGET'."
     exit 0
 fi
 
@@ -28,12 +31,22 @@ PASSED=0
 FAILED=0
 
 for test_c in "${TEST_FILES[@]}"; do
-    asm_src="${test_c%_test.c}.asm"
-    base_name="$(basename "${test_c%_test.c}")"
+    # Default: the module under test is the sibling .asm. A test living outside
+    # src/ (e.g. tests/unit/) can point at its module with "// ASM: path".
+    asm_line="$(grep -m1 '^// ASM:' "$test_c" || true)"
+    if [[ -n "$asm_line" ]]; then
+        asm_src="${asm_line#// ASM:}"
+        asm_src="${asm_src#"${asm_src%%[![:space:]]*}"}"
+    elif [[ "$test_c" == *_test.c ]]; then
+        asm_src="${test_c%_test.c}.asm"
+    else
+        asm_src="${test_c%.c}.asm"
+    fi
+    base_name="$(basename "$test_c" .c)"
 
     if [[ ! -f "$asm_src" ]]; then
         echo "[FAIL] $test_c -> Missing matching source: $asm_src"
-        ((FAILED++))
+        FAILED=$((FAILED + 1))
         continue
     fi
 
@@ -42,7 +55,7 @@ for test_c in "${TEST_FILES[@]}"; do
     main_obj="$TMP_DIR/${base_name}.o"
     if ! nasm -f elf64 -I src/ -I src/core/ -I src/include/ "$asm_src" -o "$main_obj"; then
         echo "[FAIL] $test_c -> NASM assembly error in $asm_src"
-        ((FAILED++))
+        FAILED=$((FAILED + 1))
         continue
     fi
 
@@ -54,7 +67,7 @@ for test_c in "${TEST_FILES[@]}"; do
         deps_str="${deps_line#// DEPS:}"
         for dep_asm in $deps_str; do
             dep_obj="$TMP_DIR/$(basename "${dep_asm%.asm}")_${RANDOM}.o"
-            nasm -f elf64 -I src/ "$dep_asm" -o "$dep_obj"
+            nasm -f elf64 -I src/ -I src/core/ -I src/include/ "$dep_asm" -o "$dep_obj"
             objs+=("$dep_obj")
         done
     fi
@@ -62,7 +75,7 @@ for test_c in "${TEST_FILES[@]}"; do
     test_bin="$TMP_DIR/${base_name}_test"
     if ! gcc -no-pie -Wall -Wextra -Werror "$test_c" "${objs[@]}" -o "$test_bin"; then
         echo "[FAIL] $test_c -> GCC compilation/warning error"
-        ((FAILED++))
+        FAILED=$((FAILED + 1))
         continue
     fi
 

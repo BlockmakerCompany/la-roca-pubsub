@@ -1,0 +1,55 @@
+La Roca Micro-PubSub has been deployed.
+
+{{- if .Values.envoy.enabled }}
+To reach the Envoy front-proxy:
+{{- if contains "LoadBalancer" .Values.envoy.service.type }}
+  export SVC_IP=$(kubectl get svc {{ include "la-roca-pubsub.fullname" . }}-proxy -n {{ .Release.Namespace }} -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+  curl "http://${SVC_IP}:{{ .Values.envoy.service.port }}/live"
+{{- else }}
+  kubectl port-forward svc/{{ include "la-roca-pubsub.fullname" . }}-proxy {{ .Values.envoy.service.port }}:{{ .Values.envoy.service.port }} -n {{ .Release.Namespace }}
+  # then: curl "http://127.0.0.1:{{ .Values.envoy.service.port }}/live"
+{{- end }}
+{{- else }}
+Envoy front-proxy disabled (envoy.enabled=false). Reach the engine directly:
+  kubectl port-forward svc/{{ include "la-roca-pubsub.fullname" . }}-headless 8080:8080 -n {{ .Release.Namespace }}
+  curl "http://127.0.0.1:8080/live"
+{{- end }}
+
+Distributed Grid (engine.cluster):
+{{- if .Values.engine.cluster.enabled }}
+  ENABLED. Engine pods gossip over UDP {{ .Values.engine.cluster.gossipPort }} and
+  elect a leader (highest NodeID). Inspect the live topology:
+    curl "http://<host>:8080/meta"
+
+  IMPORTANT: ROCK_PEERS and ROCK_REDIRECT_IP accept IPv4 dotted-quad literals
+  only (the engine does not resolve DNS). Kubernetes Pod IPs are dynamic, so
+  provide engine.cluster.peers explicitly (static CNI / hostNetwork), or set
+  engine.cluster.advertisePodIp=true to advertise status.podIP.
+{{- if .Values.engine.cluster.podOrdinalIdentity }}
+  Node ids come from the StatefulSet ordinal (ROCK_POD_NAME), so every replica
+  gets a distinct id.
+{{- else }}
+  WARNING: engine.cluster.nodeId is static; every replica shares it unless
+  engine.cluster.podOrdinalIdentity=true.
+{{- end }}
+{{- else }}
+  DISABLED (single-node). Set engine.cluster.enabled=true to enable the grid
+  control plane and configure engine.cluster.peers / nodeId.
+{{- end }}
+
+Concrete SHM bridge (concrete):
+{{- if .Values.concrete.enabled }}
+  ENABLED. The Concrete sidecar shares /dev/shm with the engine on UDP
+  {{ .Values.concrete.port }} (wake-up on {{ add .Values.concrete.port 1 }}).
+  Grid coordination: {{ if .Values.concrete.grid.enabled }}ENABLED (slab blocks 48..63){{ else }}disabled{{ end }}
+  {{- if .Values.concrete.ingressTopic }}
+  Ingress topic: {{ .Values.concrete.ingressTopic }}
+  {{- end }}
+
+  Try it:
+    curl -X POST -H 'X-Concrete-Block: 5' --data-binary 'hello' http://<host>:8080/pub/orders
+    curl -s http://<host>:8080/state/5 | xxd
+{{- else }}
+  DISABLED. Set concrete.enabled=true to run a Concrete sidecar in the pod and
+  boot the engine with ROCK_CONCRETE_ENABLED=1.
+{{- end }}

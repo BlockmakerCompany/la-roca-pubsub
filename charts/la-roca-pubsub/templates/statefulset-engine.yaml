@@ -1,34 +1,142 @@
+{{- $mesh := .Values.concrete.meshHost | default (printf "%s-headless.%s.svc.cluster.local" (include "la-roca-pubsub.fullname" .) .Release.Namespace) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
-  name: {{ .Release.Name }}-engine
+  name: {{ include "la-roca-pubsub.fullname" . }}-engine
+  labels:
+    {{- include "la-roca-pubsub.labels" . | nindent 4 }}
 spec:
-  serviceName: {{ .Release.Name }}-headless
+  serviceName: {{ include "la-roca-pubsub.fullname" . }}-headless
   replicas: {{ .Values.engine.replicaCount }}
+  podManagementPolicy: {{ .Values.engine.podManagementPolicy }}
   selector:
     matchLabels:
-      app: {{ .Release.Name }}-engine
+      app: {{ include "la-roca-pubsub.fullname" . }}-engine
   template:
     metadata:
       labels:
-        app: {{ .Release.Name }}-engine
+        app: {{ include "la-roca-pubsub.fullname" . }}-engine
     spec:
       containers:
-          - name: pubsub-engine
-            image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
-            imagePullPolicy: {{ .Values.engine.image.pullPolicy }}
-            ports:
-              - containerPort: 8080
-            env:
-              - name: ROCK_MSG_SIZE
-                value: {{ .Values.engine.config.msgSize | quote }}
-              - name: ROCK_MAX_MSGS
-                value: {{ .Values.engine.config.maxMsgs | quote }}
-            volumeMounts:
-              - name: topic-data
-                mountPath: /app/topics
-            resources:
-              {{- toYaml .Values.engine.resources | nindent 12 }}
+        - name: pubsub-engine
+          image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+          imagePullPolicy: {{ .Values.engine.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: gossip
+              containerPort: {{ .Values.engine.cluster.gossipPort }}
+              protocol: UDP
+          env:
+            - name: ROCK_MSG_SIZE
+              value: {{ .Values.engine.config.msgSize | quote }}
+            - name: ROCK_MAX_MSGS
+              value: {{ .Values.engine.config.maxMsgs | quote }}
+            {{- if .Values.engine.cluster.podOrdinalIdentity }}
+            # StatefulSet ordinal -> node identity. ROCK_NODE_ID is omitted so
+            # the pod ordinal wins (Grid needs ids 0..15).
+            - name: ROCK_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- if .Values.engine.cluster.enabled }}
+            {{- if not .Values.engine.cluster.podOrdinalIdentity }}
+            - name: ROCK_NODE_ID
+              value: {{ .Values.engine.cluster.nodeId | quote }}
+            {{- end }}
+            - name: ROCK_GOSSIP_PORT
+              value: {{ .Values.engine.cluster.gossipPort | quote }}
+            - name: ROCK_PARTITIONS
+              value: {{ .Values.engine.cluster.partitions | quote }}
+            - name: ROCK_REDIRECT_PORT
+              value: {{ .Values.engine.cluster.redirectPort | quote }}
+            {{- if .Values.engine.cluster.advertisePodIp }}
+            - name: ROCK_REDIRECT_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- else }}
+            - name: ROCK_REDIRECT_IP
+              value: {{ .Values.engine.cluster.redirectIp | quote }}
+            {{- end }}
+            {{- if .Values.engine.cluster.peers }}
+            - name: ROCK_PEERS
+              value: {{ join "," .Values.engine.cluster.peers | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.concrete.enabled }}
+            # Concrete bridge: same /dev/shm as the sidecar.
+            - name: ROCK_CONCRETE_ENABLED
+              value: "1"
+            - name: CONCRETE_PORT
+              value: {{ .Values.concrete.port | quote }}
+            {{- if .Values.concrete.ingressTopic }}
+            - name: ROCK_CONCRETE_INGRESS_TOPIC
+              value: {{ .Values.concrete.ingressTopic | quote }}
+            {{- end }}
+            {{- if .Values.concrete.grid.enabled }}
+            - name: ROCK_CONCRETE_GRID
+              value: "1"
+            - name: ROCK_CONCRETE_GRID_MS
+              value: {{ .Values.concrete.grid.gridMs | quote }}
+            - name: ROCK_GRID_STALE_MS
+              value: {{ .Values.concrete.grid.staleMs | quote }}
+            {{- end }}
+            {{- end }}
+          {{- if .Values.engine.probes.enabled }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.engine.probes.readinessPath }}
+              port: http
+            periodSeconds: {{ .Values.engine.probes.periodSeconds }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.engine.probes.livenessPath }}
+              port: http
+            periodSeconds: {{ .Values.engine.probes.periodSeconds }}
+          {{- end }}
+          volumeMounts:
+            - name: topic-data
+              mountPath: /app/topics
+            {{- if .Values.concrete.enabled }}
+            - name: concrete-shm
+              mountPath: /dev/shm
+            {{- end }}
+          resources:
+            {{- toYaml .Values.engine.resources | nindent 12 }}
+        {{- if .Values.concrete.enabled }}
+        # Concrete sidecar: shares the pod network namespace and /dev/shm.
+        - name: concrete
+          image: "{{ .Values.concrete.image.repository }}:{{ .Values.concrete.image.tag }}"
+          imagePullPolicy: {{ .Values.concrete.image.pullPolicy }}
+          env:
+            - name: CONCRETE_PORT
+              value: {{ .Values.concrete.port | quote }}
+            - name: CONCRETE_MESH_HOST
+              value: {{ $mesh | quote }}
+          volumeMounts:
+            - name: concrete-shm
+              mountPath: /dev/shm
+          resources:
+            {{- toYaml .Values.concrete.resources | nindent 12 }}
+        {{- end }}
+      {{- if or .Values.concrete.enabled (not .Values.engine.persistence.enabled) }}
+      volumes:
+        {{- if .Values.concrete.enabled }}
+        # Memory-backed shared directory: both containers see the same
+        # /dev/shm/concrete.data (Kubernetes equivalent of a Compose volume).
+        - name: concrete-shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.concrete.shmSizeLimit }}
+        {{- end }}
+        {{- if not .Values.engine.persistence.enabled }}
+        - name: topic-data
+          emptyDir: {}
+        {{- end }}
+      {{- end }}
   {{- if .Values.engine.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
